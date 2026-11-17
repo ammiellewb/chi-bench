@@ -50,6 +50,11 @@ from chi_bench.experiment.agents.mechanisms import (
 _CLAUDE_CONFIG_DIR = (EnvironmentPaths.agent_dir / "sessions").as_posix()
 
 STATE_DIR_ENV = "CHI_BENCH_MECH_STATE_DIR"
+# Host path of the private procedure_rules bundle (evaluate.py, rules.json,
+# manifest.json). Read on the host only; never forwarded into the container.
+PROCEDURE_BUNDLE_ENV = "CHI_BENCH_MECH_PROCEDURE_BUNDLE"
+MCP_URL_ENV = "CHI_BENCH_MECH_MCP_URL"
+PROCEDURE_BUNDLE_FILES = ("evaluate.py", "rules.json", "manifest.json")
 HANDBOOK_ROOT_ENV = "CHI_BENCH_MECH_HANDBOOK_ROOT"
 LITELLM_MODEL_PREFIX = "litellm/"
 
@@ -170,6 +175,8 @@ class ClaudeCodeMechanismsHarness(ClaudeCode):
             command=f"chmod -R a+rwX {shlex.quote(state_dir)}",
             timeout_sec=20,
         )
+        if any(mech.name == "procedure_rules" for mech in self.mechanisms):
+            await self._install_procedure_bundle(environment)
         settings_src = f"{state_dir}/settings.json"
         await self.exec_as_agent(
             environment,
@@ -185,6 +192,33 @@ class ClaudeCodeMechanismsHarness(ClaudeCode):
             state_dir,
         )
 
+    async def _install_procedure_bundle(self, environment: BaseEnvironment) -> None:
+        """Upload the private procedure_rules bundle; without one the hook no-ops."""
+        raw = (self._get_env(PROCEDURE_BUNDLE_ENV) or "").strip()
+        bundle = Path(raw).expanduser() if raw else None
+        if bundle is None or not all((bundle / n).is_file() for n in PROCEDURE_BUNDLE_FILES):
+            self.logger.warning(
+                "procedure_rules selected but %s is unset or incomplete (needs %s); "
+                "the Stop hook will allow every stop",
+                PROCEDURE_BUNDLE_ENV,
+                ", ".join(PROCEDURE_BUNDLE_FILES),
+            )
+            return
+        target = f"{self.state_dir}/procedure"
+        with tempfile.TemporaryDirectory(prefix="chi-proc-") as tmp:
+            staged = Path(tmp) / "procedure"
+            staged.mkdir()
+            for name in PROCEDURE_BUNDLE_FILES:
+                (staged / name).write_bytes((bundle / name).read_bytes())
+            await environment.upload_dir(staged, target)
+        self.logger.info("procedure_rules bundle uploaded to %s", target)
+
+    def _mcp_url(self) -> str | None:
+        for server in self.mcp_servers:
+            if server.url and server.transport != "stdio":
+                return server.url
+        return None
+
     async def run(
         self,
         instruction: str,
@@ -193,4 +227,10 @@ class ClaudeCodeMechanismsHarness(ClaudeCode):
     ) -> None:
         if self.mechanisms:
             await self._install_mechanisms(environment)
+        if any(mech.name == "procedure_rules" for mech in self.mechanisms):
+            # Claude Code's env reaches its hook processes; the hook reads the
+            # case through the same MCP endpoint the agent uses.
+            url = self._mcp_url()
+            if url:
+                self._resolved_env_vars[MCP_URL_ENV] = url
         await super().run(instruction, environment, context)

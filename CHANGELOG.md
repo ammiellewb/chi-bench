@@ -43,6 +43,13 @@
   Simultaneous blocks from several gates arrive as one templated message.
 - `payer_letter_center.generate_notification` states in its description that it is
   the only member-notification tool.
+- New opt-in `procedure_rules` mechanism: a Stop hook that rebuilds the target case from
+  the agent's MCP read tools and blocks stopping (at most twice) while a private,
+  reviewed procedure-rule bundle (`CHI_BENCH_MECH_PROCEDURE_BUNDLE`) reports violations.
+  No rules ship with chi-bench; without a reviewed bundle it allows every stop. The
+  observer now keeps the case records the agent was shown (`observed_cases.json`).
+- Fix: the verifier's scorecard provenance helper was defined after the `__main__`
+  guard, so `python -m chi_bench.verifier.task_runtime` skipped `verifier_context.json`.
 - New `completion` mechanism (included in `all`): a Claude Code Stop hook blocks ending
   the session, at most twice, while a finalized determination has no generated and
   delivered outcome letter. The `preflight` success message now tells the agent to

@@ -28,7 +28,9 @@ def test_resolve_mechanisms_parses_lists_and_all() -> None:
         "preflight",
         "policy_trace",
     ]
-    assert [m.name for m in resolve_mechanisms("all")] == list(MECHANISMS)
+    assert [m.name for m in resolve_mechanisms("all")] == [
+        name for name, mech in MECHANISMS.items() if mech.in_all
+    ]
     with pytest.raises(ValueError, match="unknown mechanism"):
         resolve_mechanisms("preflight,typo")
 

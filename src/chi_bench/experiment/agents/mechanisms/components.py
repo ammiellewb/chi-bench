@@ -53,6 +53,9 @@ class Mechanism:
     prompt: str
     hooks: tuple[HookSpec, ...] = ()
     skills: dict[str, str] = field(default_factory=dict)
+    # False keeps a mechanism out of the ``all`` alias (e.g. one that depends
+    # on a private bundle and would otherwise silently no-op in A/B arms).
+    in_all: bool = True
 
 
 _PREFLIGHT_PROMPT = """\
@@ -197,6 +200,22 @@ MECHANISMS["completion"] = Mechanism(
     hooks=(HookSpec("Stop", "", "completion_hook.py"),),
 )
 
+_PROCEDURE_RULES_PROMPT = """\
+### Mechanism: handbook procedure rules before stopping
+When you try to end the session, a stop hook checks the case against procedure rules \
+compiled from the managed-care handbook (for example, the letters and authorization a final \
+decision requires). If a rule is still open, the stop is blocked with the rule, its \
+explanation and the handbook passage it comes from. Complete the open step; if the rule does \
+not apply to this case, say why in your final message."""
+
+MECHANISMS["procedure_rules"] = Mechanism(
+    name="procedure_rules",
+    summary="Block stopping while handbook procedure rules (private bundle) report open obligations.",
+    prompt=_PROCEDURE_RULES_PROMPT,
+    hooks=(HookSpec("Stop", "", "procedure_rules_hook.py", timeout_sec=120),),
+    in_all=False,
+)
+
 OBSERVER = Mechanism(
     name="observe",
     summary="Log every tool call and capture outreach turns; no behavior change.",
@@ -225,7 +244,8 @@ def resolve_mechanisms(spec: str | None) -> list[Mechanism]:
     if not names:
         return []
     if any(name == ALL_ALIAS for name in names):
-        return list(MECHANISMS.values())
+        extra = [MECHANISMS[n] for n in MECHANISMS if n in names and not MECHANISMS[n].in_all]
+        return [m for m in MECHANISMS.values() if m.in_all] + extra
     unknown = sorted(set(names) - set(MECHANISMS) - {OBSERVER.name})
     if unknown:
         raise ValueError(

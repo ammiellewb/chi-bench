@@ -40,6 +40,53 @@ The `preflight` success message now says to confirm the state *and then continue
 remaining steps. Its earlier wording ("verify … before continuing") was followed in all 6
 mechanisms-arm P2P trials by a `determination.get_summary` call and an immediate stop.
 
+## `procedure_rules` (private rule bundle)
+
+`procedure_rules` is the general form of `completion`: the same Claude Code **Stop** hook slot,
+but the obligations come from procedure rules compiled from the handbook instead of a fixed
+tool-name table. chi-bench ships only the generic shell; **no rules, rule text or evaluator code
+are in this repository** (the rules quote the gated handbook). The mechanism is opt-in and is
+not part of `all`: select it with `mechanisms: completion,procedure_rules` (or
+`all,procedure_rules`).
+
+The harness uploads a private bundle from the host path in `CHI_BENCH_MECH_PROCEDURE_BUNDLE` to
+`<state_dir>/procedure/`. The bundle holds three files:
+
+| File | Contract |
+|---|---|
+| `evaluate.py` | Stdlib only, Python ≥ 3.10: `python3 -I evaluate.py --state <state.json> --rules rules.json` prints `{"violations": [{"rule_id", "explanation", "source_file", "source_quote"}]}` and exits 0 |
+| `rules.json` | The compiled rules the evaluator reads |
+| `manifest.json` | `policy_id`, `version`, `ir_sha256`, `status`; the hook gates only when `status` is `reviewed` |
+
+At a stop, the hook:
+
+1. takes the target case from the agent's own tool calls (the most frequent `CASE-…` id);
+2. reads that case through the **agent's** MCP endpoint (`CHI_BENCH_MECH_MCP_URL`, set by the
+   harness): `determination.get_summary`, `review.get_md_review_data`,
+   `payer_letter_center.list`, `p2p.list`;
+3. writes an export-shaped partial state (`procedure_state.json`, same table names as the
+   verifier's `exported_state.json`) and adds the case's authorization number from the case
+   records the agent was shown, which the observer keeps in `observed_cases.json`;
+4. runs the evaluator and, if it reports violations, blocks the stop with each rule id,
+   explanation and quoted handbook source.
+
+It blocks at most `CHI_BENCH_MECH_PROCEDURE_MAX_BLOCKS` (default 2) times. It **fails open**:
+without a bundle, with an unreviewed bundle, without an MCP URL or target case, or if a read or
+the evaluator fails, it allows the stop and logs the reason in `events.jsonl`. Each completed
+check logs a `procedure_check` event with the rule version and violation ids.
+
+What it cannot see: the agent cannot read audit logs, state transitions or review decisions, so
+rules over those tables evaluate against empty tables. The hook never reads the task
+expectations. Its reads go through the normal services, which record read audit entries for
+the case, as the agent's own reads do.
+
+Replay (2026-11-17, rules v4 unreviewed, no agent spend): on 140 recorded PA-UM trials, the
+evaluator on the hook's own view (simulated reads plus the observer's case records) matched the
+evaluator on the full export in 139, with no extra flags; the one difference was a missed
+violation of a rule that needs review decisions. On the recorded Sonnet 5.5 runs it flagged
+every trial that finalized a determination without a letter (9 of 9 baseline, 8 of 8
+mechanisms) and no passing trial.
+
 An always-on observer (`observe_hook.py`) is added whenever any mechanism is active. It
 writes one `tool_call` event per call and captures outreach turns; it never blocks.
 
