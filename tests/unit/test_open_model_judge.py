@@ -465,3 +465,14 @@ async def test_patient_simulator_uses_the_open_route(open_judge, monkeypatch) ->
     session.add_care_manager_message("Hello", datetime.now(UTC))
     response = await simulator.generate_response(session)
     assert response.content == "Okay." and response.stopped and response.token_usage == 9
+
+
+def test_verifier_main_guard_is_the_last_statement() -> None:
+    """`python -m` runs main() at the guard, so helpers defined after it are missing."""
+    import ast
+
+    from chi_bench.verifier import task_runtime
+
+    tree = ast.parse(Path(task_runtime.__file__).read_text())
+    last = tree.body[-1]
+    assert isinstance(last, ast.If) and "__main__" in ast.unparse(last.test)

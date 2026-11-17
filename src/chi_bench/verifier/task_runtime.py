@@ -1860,12 +1860,14 @@ def main(argv: list[str] | None = None) -> int:
     raise ValueError(f"Unsupported command: {args.command}")
 
 
-if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
-
-
 def _judge_provenance() -> dict[str, Any]:
     """Judge model and route for scorecard provenance (no credentials)."""
     from chi_bench.verifier.judge.runner_factory import judge_provenance
 
     return judge_provenance()
+
+
+# Keep last: running as `python -m` executes main() here, so every helper it
+# reaches must already be defined above this line.
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
