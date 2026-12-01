@@ -25,12 +25,13 @@ Exit-code convention used throughout:
 
 ## `cb serve`
 
-Boot the chi-Bench simulation backend in-process: FastAPI on `--port`, all three MCP servers on their fixed ports (provider 8020, payer 8100, cm 8200) on threads, and optionally the Vite frontend dev server.
+Boot the chi-Bench simulation backend in-process: FastAPI on `--port`, all three MCP servers on threads (provider 8020, payer 8100, cm 8200 by default), and optionally the Vite frontend dev server.
 
 ```
 cb serve [--port 8023] [--host 0.0.0.0] [--frontend | --no-frontend]
          [--frontend-port 5180] [--frontend-wait-timeout 120.0]
          [--log-level INFO]
+         [--provider-mcp-port 8020] [--payer-mcp-port 8100] [--cm-mcp-port 8200]
 ```
 
 **Behavior**
@@ -38,6 +39,17 @@ cb serve [--port 8023] [--host 0.0.0.0] [--frontend | --no-frontend]
 - Before binding, the command attempts to kill any chi-Bench-related process already listening on `--port` (matched by command name against a small allowlist: `python`, `python3`, `node`, `npm`, `uvicorn`). Other processes are left alone with a warning. If `lsof` is not installed (e.g. inside slim Docker images), the kill step is skipped.
 - Sets `CHI_BENCH_PAYER_MODE=agent` if unset.
 - With `--frontend`, the frontend dev server is launched only after the backend reports healthy (or `--frontend-wait-timeout` elapses).
+- The task comes from `CHI_BENCH_FIXTURES_DIR` and the state lives under `CHI_BENCH_RUNTIME_DIR`. Several servers can run side by side when each has its own `--port`, MCP ports and runtime directory (and its own `CHI_BENCH_RAW_ROOT` / `CHI_BENCH_WORKSPACE_ROOT`, if set).
+
+**Episode reset.** `POST /_admin/reset` (control token) reloads a task in place, leaving the state that `python -m chi_bench.bootstrap` followed by a new `cb serve` would start with, without restarting the process. Body fields, all optional:
+
+| Field | Meaning |
+|---|---|
+| `task_id` | Task directory to load: `<root>/<task_id>/fixtures`, searched in the `os.pathsep`-separated `CHI_BENCH_TASKS_ROOT` list, or in the current task's family directory when unset. Omit it to reload the current task. |
+| `agent_role` | Role to admit afterwards. Defaults to the role the process started with (`CHI_BENCH_AGENT_ROLE`, or all roles). |
+| `drain_timeout_sec` | Wait for admitted calls (default and maximum 120 s); on timeout the reset returns 503 and admission stays closed. |
+
+The reset closes admission for agent and trusted calls alike, waits for admitted work, then resets the SQLite store, the workspace and raw chart, the embedded FHIR client and per-task service state (patient-simulator sessions). Concurrent resets and role changes return 409. The response carries per-phase timings and a state fingerprint; `GET /_admin/state_fingerprint` returns the same digest without the audit row that `/export` appends. MCP transport sessions survive a reset; a rollout client should open a new session per episode.
 
 **Examples**
 
@@ -47,6 +59,12 @@ uv run cb serve
 
 # Backend + frontend dev server on :5180.
 uv run cb serve --frontend
+
+# A second server for parallel rollouts, then an episode reset on it.
+CHI_BENCH_RUNTIME_DIR=/tmp/cb-2 uv run cb serve --port 8123 \
+    --provider-mcp-port 8120 --payer-mcp-port 8121 --cm-mcp-port 8122
+curl -X POST localhost:8123/_admin/reset -H "Authorization: Bearer $CHI_BENCH_CONTROL_TOKEN" \
+    -H 'Content-Type: application/json' -d '{"task_id": "pa_t011_t011_o003_p01_intake_payer"}'
 ```
 
 ---
