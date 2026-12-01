@@ -297,8 +297,15 @@ def serve(
         help="Seconds to wait for backend /health before starting the frontend dev server.",
     ),
     log_level: str = typer.Option("INFO", "--log-level", help="Logging level."),
+    provider_mcp_port: int = typer.Option(8020, help="Provider MCP server port."),
+    payer_mcp_port: int = typer.Option(8100, help="Payer MCP server port."),
+    cm_mcp_port: int = typer.Option(8200, help="Care-management MCP server port."),
 ) -> None:
-    """Start the ChiBench simulation server."""
+    """Start the ChiBench simulation server.
+
+    Several servers can run side by side when each has its own HTTP and MCP
+    ports and its own CHI_BENCH_RUNTIME_DIR.
+    """
     import os
     import signal
     import threading
@@ -409,7 +416,6 @@ def serve(
     service = WorldService.from_env()
     ctx = service._ctx  # noqa: SLF001 — intentional: shared-ctx is the whole point
 
-    from chi_bench.mcp.cm_constants import CM_MCP_PORT  # noqa: E402
     from chi_bench.mcp.cm_server import build_cm_mcp  # noqa: E402
     from chi_bench.mcp.payer_server import build_payer_mcp  # noqa: E402
     from chi_bench.mcp.server import build_provider_mcp  # noqa: E402
@@ -417,9 +423,13 @@ def serve(
     from chi_bench.server.control import AgentRoleMiddleware
 
     mcp_servers = [
-        ("provider", 8020, build_provider_mcp(host=host, port=8020, ctx=ctx)),
-        ("payer", 8100, build_payer_mcp(host=host, port=8100, ctx=ctx)),
-        ("cm", CM_MCP_PORT, build_cm_mcp(host=host, port=CM_MCP_PORT, ctx=ctx)),
+        (
+            "provider",
+            provider_mcp_port,
+            build_provider_mcp(host=host, port=provider_mcp_port, ctx=ctx),
+        ),
+        ("payer", payer_mcp_port, build_payer_mcp(host=host, port=payer_mcp_port, ctx=ctx)),
+        ("cm", cm_mcp_port, build_cm_mcp(host=host, port=cm_mcp_port, ctx=ctx)),
     ]
     for role, mcp_port, mcp_server in mcp_servers:
         threading.Thread(
@@ -429,7 +439,10 @@ def serve(
             name=f"mcp-{mcp_server.name}",
             daemon=True,
         ).start()
-    typer.echo("MCP servers running — provider:8020  payer:8100  cm:8200")
+    typer.echo(
+        f"MCP servers running — provider:{provider_mcp_port}  "
+        f"payer:{payer_mcp_port}  cm:{cm_mcp_port}"
+    )
 
     try:
         uvicorn_app = create_unified_app(service=service)
