@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from chi_bench.core.enums import (
     AuthorizationType,
@@ -24,6 +24,7 @@ from chi_bench.core.enums import (
     UnitType,
     UrgencyLevel,
 )
+from chi_bench.server.control import QUIESCENCE_TIMEOUT_SEC, AgentRole
 
 
 # ── Shared / generic ────────────────────────────────────────────────
@@ -620,3 +621,46 @@ class PhaseMarkerBody(BaseModel):
     ]
     role: Literal["provider", "payer"]
     role_phase: str
+
+
+class EpisodeResetBody(BaseModel):
+    """POST body for ``/_admin/reset``."""
+
+    task_id: str | None = Field(
+        default=None,
+        description=(
+            "Task directory name under a CHI_BENCH_TASKS_ROOT entry (or the current task's "
+            "family); omit it to reload the current task."
+        ),
+    )
+    agent_role: AgentRole | None = Field(
+        default=None,
+        description="Role to admit after the reset; omit it for the role the process started with.",
+    )
+    drain_timeout_sec: float = Field(
+        default=QUIESCENCE_TIMEOUT_SEC,
+        gt=0,
+        le=QUIESCENCE_TIMEOUT_SEC,
+        description="How long to wait for admitted calls before refusing with 503.",
+    )
+
+
+class EpisodeResetTimings(BaseModel):
+    drain_ms: float = Field(description="Waiting for admitted calls to finish.")
+    reset_ms: float = Field(description="Store reset, bootstrap and load of the task.")
+    fingerprint_ms: float = Field(description="Hashing the store and workspace.")
+    total_ms: float
+
+
+class StateFingerprint(BaseModel):
+    store: str = Field(description="SHA-256 over every SQLite row, in rowid-stable order.")
+    workspace: str = Field(description="SHA-256 over the workspace and raw-chart file trees.")
+
+
+class EpisodeResetResult(BaseModel):
+    task_id: str
+    fixtures_dir: str
+    task_kind: str
+    agent_role: AgentRole | None = Field(description="Role admitted after the reset; null is all.")
+    timings: EpisodeResetTimings
+    fingerprint: StateFingerprint

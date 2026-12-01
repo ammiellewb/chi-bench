@@ -834,6 +834,12 @@ class WorldService:
 
         return run_reference(self._ctx)
 
+    def reset_episode(self, fixtures_dir: Path | str | None = None) -> None:
+        self._ctx.reset_episode(fixtures_dir)
+
+    def state_fingerprint(self) -> dict[str, str]:
+        return self._ctx.state_fingerprint()
+
     # ── Provider domain methods (delegated) ─────────────────────────
 
     def get_patient_chart(self, case_id: str) -> dict[str, Any]:

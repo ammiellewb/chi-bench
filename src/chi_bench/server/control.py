@@ -8,7 +8,7 @@ import inspect
 import os
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from functools import wraps
 from typing import Annotated, Any, Literal, TypeVar, cast
 
@@ -36,15 +36,20 @@ class AgentAccessState:
         if role is not None and role not in (*_MCP_ROLES, "closed"):
             raise ValueError("Invalid agent role configuration")
         self.role = cast(AgentRole | None, role)
+        # The role a new process starts with; an episode reset restores it.
+        self.initial_role = self.role
         self._lock = threading.Lock()
         self._active = 0
         self._generation = 0
+        self._resetting = False
         self._workers: set[asyncio.Task[Any]] = set()
 
     def set_role(self, role: AgentRole) -> None:
         if role not in (*_MCP_ROLES, "closed"):
             raise ValueError("Invalid agent role")
         with self._lock:
+            if self._resetting:
+                raise RuntimeError("An episode reset is in progress")
             if self._active:
                 raise RuntimeError("Use change_role to drain active agent work")
             self._generation += 1
@@ -62,9 +67,12 @@ class AgentAccessState:
         with self._lock:
             return self._active
 
-    def _admit(self, role: MCPRole, trusted: bool) -> None:
+    def _admit(self, role: MCPRole | None, trusted: bool) -> None:
         with self._lock:
-            if not trusted and not self._permits(role):
+            if self._resetting:
+                # Trusted callers too: a reset replaces the world under them.
+                raise HTTPException(status_code=503, detail="An episode reset is in progress")
+            if not trusted and (role is None or not self._permits(role)):
                 raise HTTPException(status_code=403, detail="Agent role is not active")
             self._active += 1
 
@@ -84,6 +92,8 @@ class AgentAccessState:
         if role not in (*_MCP_ROLES, "closed"):
             raise ValueError("Invalid agent role")
         with self._lock:
+            if self._resetting:
+                raise HTTPException(status_code=409, detail="An episode reset is in progress")
             self.role = "closed"
             self._generation += 1
             generation = self._generation
@@ -99,6 +109,60 @@ class AgentAccessState:
             if remaining <= 0:
                 raise HTTPException(status_code=503, detail="Agent work did not become quiescent")
             await asyncio.sleep(min(0.01, remaining))
+
+    async def run_exclusive(
+        self,
+        operation: Callable[[], _T],
+        *,
+        reopen_role: AgentRole | None,
+        timeout_sec: float = QUIESCENCE_TIMEOUT_SEC,
+    ) -> _T:
+        """Close admission to everyone, drain admitted work, run *operation* alone.
+
+        *operation* runs in a worker thread. ``reopen_role`` (``None`` admits
+        every role) takes effect only if it succeeds. A drain timeout, a
+        failure, or a concurrent reset leaves admission closed, so a partly
+        replaced world is never served. Cancelling the caller does not end
+        exclusivity before the thread finishes.
+        """
+        if reopen_role is not None and reopen_role not in (*_MCP_ROLES, "closed"):
+            raise ValueError("Invalid agent role")
+        with self._lock:
+            if self._resetting:
+                raise HTTPException(
+                    status_code=409, detail="An episode reset is already in progress"
+                )
+            self._resetting = True
+            self.role = "closed"
+            # Supersedes any role change still waiting for quiescence.
+            self._generation += 1
+        try:
+            deadline = time.monotonic() + timeout_sec
+            while True:
+                with self._lock:
+                    if self._active == 0:
+                        break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise HTTPException(
+                        status_code=503, detail="Agent work did not become quiescent"
+                    )
+                await asyncio.sleep(min(0.01, remaining))
+        except BaseException:
+            with self._lock:
+                self._resetting = False
+            raise
+
+        worker = asyncio.create_task(asyncio.to_thread(operation))
+
+        def finished(task: asyncio.Task[_T]) -> None:
+            with self._lock:
+                if not task.cancelled() and task.exception() is None:
+                    self.role = reopen_role
+                self._resetting = False
+
+        worker.add_done_callback(finished)
+        return await asyncio.shield(worker)
 
     async def run(
         self, role: MCPRole, operation: Callable[[], Awaitable[_T]], *, trusted: bool = False
@@ -184,6 +248,20 @@ class AgentRoleMiddleware:
                 await response(scope, receive, send)
                 return
         await self.app(scope, receive, send)
+
+
+def track_control_work() -> Iterator[None]:
+    """FastAPI dependency: count a trusted control request as admitted work.
+
+    An episode reset waits for these requests and refuses new ones, so an
+    export or oracle run never reads or writes a half-replaced world.
+    """
+    state = agent_access_state
+    state._admit(None, trusted=True)
+    try:
+        yield
+    finally:
+        state._finish()
 
 
 def _valid_control_authorization(authorization: str | None) -> bool:

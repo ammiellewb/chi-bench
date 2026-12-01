@@ -173,6 +173,25 @@ class WorldStore:
             self._open_connections()
             self._create_schema()
 
+    def content_digest(self) -> str:
+        """Hash every row of the three databases, read-only.
+
+        ``rowid`` is included because some readers list resources in save order.
+        """
+        digest = hashlib.sha256()
+        with self._provider_lock, self._payer_lock, self._audit_lock:
+            for side, connection in (("provider", self._provider), ("payer", self._payer)):
+                rows = connection.execute(
+                    "SELECT rowid, resource_type, resource_id, payload FROM resources "
+                    "ORDER BY resource_type, resource_id"
+                )
+                for row in rows:
+                    digest.update(json.dumps([side, *row]).encode())
+            for table in ("audit_logs", "state_transitions", "stage_traces"):
+                for row in self._audit.execute(f"SELECT * FROM {table} ORDER BY id"):
+                    digest.update(json.dumps([table, *row]).encode())
+        return digest.hexdigest()
+
     def initialize_from_scenario(self, scenario: ScenarioDefinition) -> None:
         fingerprint = self._world_fingerprint(scenario)
         self._init_lock_path.touch(exist_ok=True)

@@ -47,6 +47,7 @@ from chi_bench.core.errors import InvalidCaseActionError
 from chi_bench.core.e2e_payer_gt import bind_hidden_policy_for_case, source_case_ids
 from chi_bench.core.fast_forward import compute_preapplied_artifacts
 from chi_bench.core.loaders import (
+    SESSION_MANIFEST_FILENAME,
     load_e2e_payer_gt,
     load_expectation_definition,
     load_scenario_with_world,
@@ -247,6 +248,22 @@ class ServiceContext:
         self._raw_workspace_root_override: Path | None = (
             Path(configured_raw_root) if configured_raw_root else None
         )
+        self._fhir_state_lock = RLock()
+        configured_mode = os.environ.get("CHI_BENCH_PAYER_MODE")
+        self._configured_payer_mode = PayerMode(configured_mode) if configured_mode else None
+        self._fhir_client_instance: Any = (
+            None  # FHIRClient | PartitionedFHIRClient | ScenarioFHIRClient
+        )
+        self._clear_episode_state()
+
+    def _clear_episode_state(self) -> None:
+        """Return every per-task attribute to the value a new process starts with.
+
+        ``__init__`` and ``reset_episode`` share this method, so an in-place
+        reset cannot drift from a fresh start when a field is added. Process
+        configuration (paths, environment-derived modes, locks) stays in
+        ``__init__``.
+        """
         self._scenario: ScenarioDefinition | None = None
         self._expectations: ExpectationDefinition | None = None
         self._manifest: TaskManifest | None = None
@@ -260,14 +277,15 @@ class ServiceContext:
         self._is_session: bool = False
         self._clock: WorldClock | None = None
         self._cm_loaded: bool = False
-        self._fhir_client_instance: Any = (
-            None  # FHIRClient | PartitionedFHIRClient | ScenarioFHIRClient
-        )
-        self._fhir_backend = ""
-        self._fhir_seeded = False
-        self._fhir_state_lock = RLock()
-        configured_mode = os.environ.get("CHI_BENCH_PAYER_MODE")
-        self._configured_payer_mode = PayerMode(configured_mode) if configured_mode else None
+        with self._fhir_state_lock:
+            # The embedded FHIR client holds agent writes (ServiceRequests)
+            # in memory; it is rebuilt lazily from the next scenario.
+            if self._fhir_client_instance is not None:
+                self._fhir_client_instance.close()
+            self._fhir_client_instance = None
+            self._fhir_backend = ""
+            self._fhir_seeded = False
+        self._ws_artifact_index_cache: dict[str, WorkspaceArtifact] | None = None
         self.agent_owned_payer_workflow = False
         self.payer_mode = PayerMode.AUTO
         self.task_actor = TaskActor.PROVIDER
@@ -393,6 +411,65 @@ class ServiceContext:
             self._try_fhir_operation(self._reset_external_fhir_resources)
             self._try_fhir_operation(self._seed_external_fhir_resources, force=True)
         self._ensure_workspace_materialized(reset=True)
+
+    def reset_episode(self, fixtures_dir: Path | str | None = None) -> None:
+        """Reload a task in place, leaving the state a fresh trial process starts with.
+
+        A fresh trial runs ``python -m chi_bench.bootstrap`` and then builds a
+        new context in ``cb serve``. This method reproduces that sequence on
+        the live context, so MCP tools and HTTP routes bound to its services
+        stay valid. ``fixtures_dir`` switches the task; ``None`` reloads the
+        current one.
+
+        The caller must hold off every other request while this runs; the
+        unified server does that through ``AgentAccessState.run_exclusive``.
+        """
+        if fixtures_dir is not None:
+            self.fixtures_dir = Path(fixtures_dir)
+        self._clear_episode_state()
+        for service in list(vars(self).values()):
+            reset_service = getattr(service, "reset_episode_state", None)
+            if callable(reset_service):
+                reset_service()
+        # bootstrap() resets the store only on the scenario path; the CM path
+        # seeds on load, so stale agent writes would otherwise survive.
+        self.store.reset()
+        if (
+            self.fixtures_dir is not None
+            and (self.fixtures_dir / SESSION_MANIFEST_FILENAME).exists()
+        ):
+            self.bootstrap_session()
+        else:
+            self.bootstrap()
+        # The fresh serve process loads the bootstrapped runtime once more.
+        self.ensure_loaded()
+
+    def state_fingerprint(self) -> dict[str, str]:
+        """Digest the world without mutating it (``export_state`` appends audit rows).
+
+        ``store`` covers every SQLite row; ``workspace`` covers every file the
+        agent or the raw chart can see. Both are deterministic for a given
+        task, runtime directory and sequence of agent actions.
+        """
+        workspace = hashlib.sha256()
+        roots = [self.workspace_root]
+        if not self.raw_workspace_root.is_relative_to(self.workspace_root):
+            roots.append(self.raw_workspace_root)
+        for index, root in enumerate(roots):
+            workspace.update(f"R {index}\n".encode())
+            if not root.exists():
+                continue
+            for path in sorted(root.rglob("*")):
+                if path.is_symlink():
+                    workspace.update(
+                        f"L {path.relative_to(root)} -> {os.readlink(path)}\n".encode()
+                    )
+                elif path.is_file():
+                    workspace.update(f"F {path.relative_to(root)}\n".encode())
+                    workspace.update(hashlib.sha256(path.read_bytes()).digest())
+                elif path.is_dir():
+                    workspace.update(f"D {path.relative_to(root)}\n".encode())
+        return {"store": self.store.content_digest(), "workspace": workspace.hexdigest()}
 
     def bootstrap_session(self) -> None:
         """Bootstrap a single shared WorldStore for all tasks in a session manifest.

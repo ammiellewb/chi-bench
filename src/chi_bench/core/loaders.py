@@ -137,6 +137,36 @@ def load_session_manifest(fixtures_dir: Path | str) -> SessionManifest:
     return SessionManifest.model_validate_json(path.read_text())
 
 
+def resolve_task_fixtures_dir(task_id: str, current_fixtures_dir: Path | None) -> Path:
+    """Find ``<tasks root>/<task_id>/fixtures`` for an episode reset.
+
+    ``CHI_BENCH_TASKS_ROOT`` lists the roots (``os.pathsep``-separated), as the
+    trial entrypoint uses it. Unset, the root is the task family that holds the
+    current fixtures, which is ``data/<family>/tasks`` on a host checkout.
+    Raise ``LookupError`` unless exactly one root holds the task.
+    """
+    import os
+
+    if task_id in {"", ".", ".."} or "/" in task_id or "\\" in task_id:
+        raise ValueError("task_id must be a single directory name")
+    configured = os.environ.get("CHI_BENCH_TASKS_ROOT", "")
+    roots = [Path(item) for item in configured.split(os.pathsep) if item]
+    if not roots and current_fixtures_dir is not None:
+        roots = [current_fixtures_dir.parent.parent]
+    matches = [
+        root / task_id / "fixtures"
+        for root in roots
+        if any(
+            (root / task_id / "fixtures" / name).is_file()
+            for name in (TASK_MANIFEST_FILENAME, SESSION_MANIFEST_FILENAME, SCENARIO_FILENAME)
+        )
+    ]
+    if len(matches) != 1:
+        found = "several task roots" if matches else "no task root"
+        raise LookupError(f"Task {task_id!r} was found in {found}")
+    return matches[0]
+
+
 def load_shared_world_definition(world_id: str) -> SharedWorldDefinition:
     import os
 

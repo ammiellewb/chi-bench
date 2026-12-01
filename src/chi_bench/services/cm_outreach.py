@@ -101,6 +101,14 @@ def _resolve_cm_conversation_max_turns(manifest: dict[str, Any] | None) -> int:
 class CMOutreachService:
     def __init__(self, ctx: ServiceContext):
         self.ctx = ctx
+        self.reset_episode_state()
+
+    def reset_episode_state(self) -> None:
+        """Drop live simulator conversations and the task's persona.
+
+        ``ServiceContext.reset_episode`` calls this so a reused process starts
+        the next task the way a new one would.
+        """
         self._patient_simulators: dict[str, Any] = {}
         # Lazy-resolve PatientPersonaContract on first access.
         # Eager resolution at __init__ races with ServiceContext.ensure_loaded
