@@ -23,11 +23,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import functools
+import hashlib
 import json
 import logging
 import os
 import re
 import sys
+import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -694,9 +696,92 @@ def _build_model_settings(
     kwargs: dict[str, Any] = {"retry": retry}
     if reasoning_effort:
         kwargs["reasoning"] = {"effort": reasoning_effort}
+    # Sampling knobs for rollout collection (variance runs, teacher sampling); unset keeps
+    # the server's defaults, which is the benchmark baseline.
+    if temperature := os.environ.get("OPENAI_AGENTS_TEMPERATURE", "").strip():
+        kwargs["temperature"] = float(temperature)
+    extra_body: dict[str, Any] = {}
+    if raw_extra := os.environ.get("OPENAI_AGENTS_EXTRA_BODY", "").strip():
+        extra_body.update(json.loads(raw_extra))
     if separate_reasoning:
-        kwargs["extra_body"] = {"separate_reasoning": True}
+        extra_body["separate_reasoning"] = True
+    if extra_body:
+        kwargs["extra_body"] = extra_body
     return ModelSettings(**kwargs)
+
+
+EXCHANGE_LOG_ENV = "OPENAI_AGENTS_EXCHANGE_LOG"
+
+
+class ExchangeRecorder:
+    """Append every Chat Completions request and response, as sent on the wire, to a JSONL file.
+
+    ``trace.jsonl`` is rebuilt from SDK items after the run: it flattens parallel tool calls
+    into one-call steps and is lost when ``Runner.run`` raises. Training export needs the
+    exact messages and tool schemas the model saw, so this records the HTTP bodies instead.
+    The SDK resends the whole history on every call; a request whose messages extend the
+    previous request's stores only the new tail (``prefix`` = messages reused), and the tool
+    list only when it changes, so an episode costs about one copy of its final context.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._previous: list[Any] = []
+        self._tools_digest: str | None = None
+        self._index = 0
+        self._sent: dict[int, float] = {}
+
+    def client(self) -> Any:
+        import httpx
+        from openai import AsyncOpenAI
+
+        hooks = {"request": [self._on_request], "response": [self._on_response]}
+        return AsyncOpenAI(http_client=httpx.AsyncClient(event_hooks=hooks, timeout=600.0))
+
+    async def _on_request(self, request: Any) -> None:
+        self._sent[id(request)] = time.time()
+
+    async def _on_response(self, response: Any) -> None:
+        request = response.request
+        if not request.url.path.endswith("/chat/completions"):
+            return
+        sent = self._sent.pop(id(request), None)
+        await response.aread()
+        try:
+            body = json.loads(request.content or b"{}")
+        except ValueError:
+            body = {"_raw": request.content.decode("utf-8", "replace")}
+        try:
+            reply: Any = response.json()
+        except ValueError:
+            reply = {"_raw": response.text}
+        messages = body.pop("messages", None) or []
+        tools = body.pop("tools", None)
+        record: dict[str, Any] = {
+            "index": self._index,
+            "sent_at": sent,
+            "latency_s": None if sent is None else round(time.time() - sent, 3),
+            "status": response.status_code,
+            "params": body,
+        }
+        reused = len(self._previous)
+        if reused and messages[:reused] == self._previous:
+            record["prefix"] = reused
+            record["messages"] = messages[reused:]
+        else:
+            record["prefix"] = 0
+            record["messages"] = messages
+        digest = hashlib.sha256(json.dumps(tools, sort_keys=True).encode()).hexdigest()
+        if digest != self._tools_digest:
+            record["tools"] = tools
+            self._tools_digest = digest
+        record["tools_sha256"] = digest
+        record["response"] = reply
+        self._previous = messages
+        self._index += 1
+        with self.path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
 
 
 def _env_int(name: str, default: int = 0) -> int:
@@ -787,6 +872,13 @@ async def run_agent(instruction: str, mcp_url: str, logs_dir: Path = DEFAULT_LOG
         wrap=_wrap_model,
     )
     run_config = RunConfig(model_provider=provider)
+    exchange_log = os.environ.get(EXCHANGE_LOG_ENV)
+    if exchange_log and not is_tinker_chat:
+        from agents import set_default_openai_client
+
+        set_default_openai_client(
+            ExchangeRecorder(Path(exchange_log)).client(), use_for_tracing=False
+        )
 
     async with (
         MCPServerStreamableHttp(
