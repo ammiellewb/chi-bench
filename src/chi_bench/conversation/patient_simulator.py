@@ -11,7 +11,8 @@ import anthropic
 from chi_bench.conversation.message import STOP_SIGNAL
 from chi_bench.conversation.persona import PatientPersonaConfig, build_system_prompt
 from chi_bench.conversation.session import ConversationSession
-from chi_bench.llm_routes import chat_text, simulator_route
+from chi_bench.conversation.sim_profile import PatientSimSettings
+from chi_bench.llm_routes import chat_reply, simulator_route
 
 DEFAULT_MODEL = "claude-sonnet-5"
 
@@ -66,12 +67,17 @@ class PatientSimulator:
         else:
             self._model = model or os.environ.get("CHI_BENCH_PATIENT_SIM_MODEL", DEFAULT_MODEL)
             self._client = anthropic.AsyncAnthropic()
-        self._system_prompt = build_system_prompt(
-            scenario=scenario,
-            clinical_context=clinical_context,
-            persona_config=persona_config,
-            persona_contract_text=patient_profile,
-            voice=voice,
+        # Read per simulator, like the route: CHI_BENCH_SIM_PROFILE is opt-in and
+        # the default leaves the benchmark prompt and reply budget untouched.
+        self._settings = PatientSimSettings.from_env()
+        self._system_prompt = self._settings.system_prompt(
+            build_system_prompt(
+                scenario=scenario,
+                clinical_context=clinical_context,
+                persona_config=persona_config,
+                persona_contract_text=patient_profile,
+                voice=voice,
+            )
         )
 
     def _build_llm_messages(self, session: ConversationSession) -> list[dict[str, str]]:
@@ -103,21 +109,18 @@ class PatientSimulator:
                 from dataclasses import replace
 
                 route = replace(route, model=self._model)
-            raw_text, token_usage = await asyncio.to_thread(
-                chat_text,
+            reply = await asyncio.to_thread(
+                chat_reply,
                 route,
                 system_msg,
                 api_messages,
-                max_tokens=route.max_tokens or 4096,
+                max_tokens=self._settings.reply_max_tokens or route.max_tokens or 4096,
             )
-            elapsed = time.monotonic() - start
-            stopped = self.detect_stop_signal(raw_text)
-            content = self.strip_stop_signal(raw_text) if stopped else raw_text
-            return SimulatorResponse(
-                content=content,
-                stopped=stopped,
-                token_usage=token_usage,
-                generation_time_seconds=elapsed,
+            return self._response(
+                reply.text,
+                usage=reply.total_tokens,
+                truncated=reply.truncated,
+                elapsed=time.monotonic() - start,
             )
         request_options: dict[str, Any] = {}
         if self._model == "claude-sonnet-5":
@@ -126,22 +129,27 @@ class PatientSimulator:
             request_options["thinking"] = {"type": "disabled"}
         response = await self._client.messages.create(
             model=self._model,
-            max_tokens=1024,
+            max_tokens=self._settings.reply_max_tokens or 1024,
             system=system_msg,
             messages=api_messages,
             **request_options,
         )
-        elapsed = time.monotonic() - start
+        return self._response(
+            response.content[0].text,
+            usage=response.usage.input_tokens + response.usage.output_tokens,
+            truncated=getattr(response, "stop_reason", None) == "max_tokens",
+            elapsed=time.monotonic() - start,
+        )
 
-        raw_text = response.content[0].text
+    def _response(
+        self, raw_text: str, *, usage: int, truncated: bool, elapsed: float
+    ) -> SimulatorResponse:
         stopped = self.detect_stop_signal(raw_text)
         content = self.strip_stop_signal(raw_text) if stopped else raw_text
-        token_usage = response.usage.input_tokens + response.usage.output_tokens
-
         return SimulatorResponse(
-            content=content,
+            content=self._settings.finish_reply(content, truncated=truncated),
             stopped=stopped,
-            token_usage=token_usage,
+            token_usage=usage,
             generation_time_seconds=elapsed,
         )
 

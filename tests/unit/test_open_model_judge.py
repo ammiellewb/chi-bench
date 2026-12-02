@@ -35,6 +35,8 @@ ROUTE_VARS = [
     "CHI_BENCH_SIM_MAX_TOKENS",
     "CHI_BENCH_P2P_SIMULATOR_MODEL",
     "CHI_BENCH_PATIENT_SIM_MODEL",
+    "CHI_BENCH_SIM_PROFILE",
+    "CHI_BENCH_SIM_REPLY_MAX_TOKENS",
 ]
 QWEN = "Qwen/Qwen3.6-35B-A3B-FP8"
 EMPTY_VERDICTS = json.dumps({"rubric_verdicts": {}})
@@ -448,8 +450,10 @@ async def test_patient_simulator_uses_the_open_route(open_judge, monkeypatch) ->
     monkeypatch.setattr(patient_simulator.anthropic, "AsyncAnthropic", no_anthropic)
     monkeypatch.setattr(
         patient_simulator,
-        "chat_text",
-        lambda route, system, messages, *, max_tokens: (f"Okay. {STOP_SIGNAL}", 9),
+        "chat_reply",
+        lambda route, system, messages, *, max_tokens: llm_routes.ChatReply(
+            f"Okay. {STOP_SIGNAL}", 9, "stop"
+        ),
     )
     simulator = patient_simulator.PatientSimulator(
         scenario={}, clinical_context="", patient_profile="Remain in character as the patient."
