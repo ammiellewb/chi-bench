@@ -56,6 +56,10 @@ FORWARDED_ENV_KEYS: tuple[str, ...] = (
     "CHI_BENCH_SIM_MODEL",
     "CHI_BENCH_SIM_EXTRA_BODY",
     "CHI_BENCH_SIM_MAX_TOKENS",
+    # Opt-in training-environment patient-simulator profile
+    # (chi_bench.conversation.sim_profile); unset keeps the benchmark simulator.
+    "CHI_BENCH_SIM_PROFILE",
+    "CHI_BENCH_SIM_REPLY_MAX_TOKENS",
     "ANTHROPIC_API_KEY",
     "GEMINI_API_KEY",
     "GROK_API_KEY",

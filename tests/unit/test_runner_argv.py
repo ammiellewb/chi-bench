@@ -284,3 +284,16 @@ def test_claude_code_mechanisms_litellm_route_adds_proxy_pair(tmp_path):
         "LITELLM_BASE_URL=http://gpubox:4000" in pairs and "ANTHROPIC_API_KEY=native-key" in pairs
     )
     assert not any(p.startswith("OPENAI_API_KEY=") for p in pairs)
+
+
+def test_environment_kwargs_select_a_local_runtime_image(tmp_path):
+    cfg = ExperimentConfig(
+        dataset=str(tmp_path),
+        agent="openai-agents",
+        environment="docker",
+        environment_kwargs={"image": "chi-bench:c0b", "agent_image": "chi-bench:agent"},
+    )
+    cmd = _build_harbor_command(cfg, env={})
+    pairs = [cmd[i + 1] for i, x in enumerate(cmd) if x == "--environment-kwarg"]
+    assert "image=chi-bench:c0b" in pairs and "agent_image=chi-bench:agent" in pairs
+    assert ExperimentConfig(dataset=str(tmp_path)).environment_kwargs == {}

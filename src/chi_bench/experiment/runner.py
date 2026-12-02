@@ -657,6 +657,8 @@ def _build_harbor_command(
             "dataset_content_sha256=" + json.dumps(cfg.dataset_content_sha256),
         ]
         cmd += ["--environment-kwarg", "dataset_domains=" + json.dumps(cfg.dataset_domains)]
+    for key, value in sorted(cfg.environment_kwargs.items()):
+        cmd += ["--environment-kwarg", f"{key}={value}"]
 
     for key, value in sorted(cfg.verifier_env.items()):
         cmd += ["--verifier-env", f"{key}={value}"]

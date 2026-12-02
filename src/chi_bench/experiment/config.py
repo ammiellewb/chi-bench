@@ -137,6 +137,14 @@ class ExperimentConfig(BaseModel):
         default_factory=dict,
         description="Verifier environment variables passed as KEY=VALUE.",
     )
+    environment_kwargs: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Additional Harbor environment kwargs passed as key=value, e.g. "
+            "{'image': 'chi-bench:c0b', 'agent_image': 'chi-bench:agent'} to run a "
+            "locally built runtime image under the docker backend."
+        ),
+    )
     tool_mode: str = Field(
         default="mcp",
         description=(

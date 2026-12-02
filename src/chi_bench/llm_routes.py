@@ -215,6 +215,18 @@ def chat_completion_raw(
     raise LLMRouteError(f"{route.role} request failed after {attempts} attempts: {last}")
 
 
+@dataclass(frozen=True)
+class ChatReply:
+    text: str
+    total_tokens: int
+    finish_reason: str | None
+
+    @property
+    def truncated(self) -> bool:
+        """The server stopped at the token cap rather than at a natural end."""
+        return self.finish_reason == "length"
+
+
 def chat_text(
     route: LLMRoute,
     system: str,
@@ -224,6 +236,19 @@ def chat_text(
     timeout_s: float = 300.0,
 ) -> tuple[str, int]:
     """One text turn: returns ``(reply, total_tokens)``."""
+    reply = chat_reply(route, system, messages, max_tokens=max_tokens, timeout_s=timeout_s)
+    return reply.text, reply.total_tokens
+
+
+def chat_reply(
+    route: LLMRoute,
+    system: str,
+    messages: list[dict[str, str]],
+    *,
+    max_tokens: int,
+    timeout_s: float = 300.0,
+) -> ChatReply:
+    """One text turn, with the server's finish reason."""
     payload = chat_completion_raw(
         route,
         [{"role": "system", "content": system}, *messages],
@@ -242,4 +267,4 @@ def chat_text(
     total = usage.get("total_tokens")
     if not isinstance(total, int):
         total = int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0)
-    return text, total
+    return ChatReply(text=text, total_tokens=total, finish_reason=choice.get("finish_reason"))
