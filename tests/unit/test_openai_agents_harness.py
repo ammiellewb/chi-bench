@@ -507,3 +507,34 @@ async def test_baseline_run_forwards_no_mechanism_or_nudge_env(
         k.startswith(("OPENAI_AGENTS_MECH", "OPENAI_AGENTS_PROGRESS", "OPENAI_AGENTS_TURN_B"))
         for k in captured["env"]
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("kwargs", "expected"), [({}, "1"), ({"read_pdf_text": "false"}, "0")])
+async def test_pdf_text_reader_is_on_unless_turned_off(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, kwargs: dict[str, Any], expected: str
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_AGENTS_READ_PDF_TEXT", raising=False)
+    harness = OpenAIAgentsHarness(
+        logs_dir=tmp_path,
+        model_name="openai/gpt-5.5",
+        mcp_servers=[
+            MCPServerConfig(
+                name="chi_bench",
+                transport="streamable-http",
+                url="http://chi-bench-server:8000/mcp",
+            )
+        ],
+        **kwargs,
+    )
+    captured: dict[str, Any] = {}
+
+    async def fake_exec_as_agent(environment, *, command: str, env: dict[str, str]):
+        captured.update(env=env)
+
+    monkeypatch.setattr(harness, "exec_as_agent", fake_exec_as_agent)
+    await harness.run("Complete the task", object(), AgentContext())
+
+    assert captured["env"]["OPENAI_AGENTS_READ_PDF_TEXT"] == expected

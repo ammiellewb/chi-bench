@@ -133,7 +133,7 @@ def _install_fake_agents_sdk(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[
     openai_module.AsyncOpenAI = CapturingAsyncOpenAI
 
     local_tools_module = ModuleType("chi_bench.experiment.agents.openai_agents_local_tools")
-    local_tools_module.build_local_tools = lambda _logs_dir: []
+    local_tools_module.build_local_tools = lambda _logs_dir, **_kwargs: []
 
     async def _sink(_context: Any, _params: str) -> str:
         return "sink"

@@ -298,6 +298,9 @@ Configs:
   A new runner-side module must be added to both Dockerfiles and the test, and must import no
   other chi-bench package (`openai_agents_resilience` duplicates the mechanisms defaults for this
   reason). Rebuild with `uv run cb docker build` before a local trial picks up runner edits.
+- **`openai-agents` runs before `feat/chart-reader` could not read any chart PDF** (`local-fs-read`
+  was UTF-8 only); it now extracts PDF page text by default. **Why:** comparing those runs with
+  new ones confounds the harness with the model; pass `read_pdf_text: false` to reproduce them.
 - **Misnamed or invented tool calls no longer abort `openai-agents` trials.** The runner resolves
   separator variants and routes unknown names to a hidden sink that returns an error to the model;
   diagnose with `agent/stages.jsonl`, the `stages`/`partial_usage` fields in `run_result.json`,

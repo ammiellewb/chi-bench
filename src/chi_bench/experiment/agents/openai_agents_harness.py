@@ -103,6 +103,15 @@ class OpenAIAgentsHarness(BaseInstalledAgent):
             default=100_000,
             env_fallback="OPENAI_AGENTS_MAX_TOOL_RETURN_CHARS",
         ),
+        # local-fs-read returns PDF page text (on by default); false restores
+        # the UTF-8-only reader that cannot open the case's chart PDFs.
+        CliFlag(
+            "read_pdf_text",
+            cli="--read-pdf-text",
+            type="bool",
+            default=True,
+            env_fallback="OPENAI_AGENTS_READ_PDF_TEXT",
+        ),
         CliFlag(
             "provider_route",
             cli="--provider-route",
@@ -384,6 +393,9 @@ class OpenAIAgentsHarness(BaseInstalledAgent):
             env["OPENAI_AGENTS_MAX_RETRIES"] = str(self._resolved_flags.get("max_retries", 10))
             env["OPENAI_AGENTS_MAX_TOOL_RETURN_CHARS"] = str(
                 self._resolved_flags.get("max_tool_return_chars", 100_000)
+            )
+            env["OPENAI_AGENTS_READ_PDF_TEXT"] = (
+                "1" if self._resolved_flags.get("read_pdf_text", True) else "0"
             )
             if env.get("OPENAI_BASE_URL") == self.TINKER_BASE_URL:
                 env["OPENAI_AGENTS_API_MODE"] = "chat_completions"

@@ -5,6 +5,10 @@ that ``claude-code`` / ``codex`` / ``deepagents`` already provide via their
 CLIs. All eight tools are installed unconditionally on every run; there is
 no CLI flag to toggle them.
 
+``local-fs-read`` returns the extracted text of a PDF, page by page, where
+the ``claude-code`` Read tool hands the model the document itself; without it
+an open model cannot read the case's chart PDFs at all.
+
 Output handling: every tool's return value passes through
 ``openai_agents_runner._truncate_or_spill`` with the same
 ``OPENAI_AGENTS_MAX_TOOL_RETURN_CHARS`` budget the MCP patch uses, so
@@ -19,7 +23,9 @@ the container, not from the tool layer.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
+import re
 import shutil
 import subprocess
 import time
@@ -97,45 +103,144 @@ _tool_sleep = FunctionTool(
 # ---------------------------------------------------------------------------
 # Tier 1 — filesystem
 # ---------------------------------------------------------------------------
-def _make_fs_read(logs_dir: Path) -> FunctionTool:
+_PDF_MAGIC = b"%PDF-"
+# Chromium-rendered chart PDFs encode "office" and "stiffness" with ligature
+# glyphs; expanding them keeps extracted text greppable and matches what a
+# reader of the rendered page sees.
+_LIGATURES = str.maketrans(
+    {
+        "\ufb00": "ff",
+        "\ufb01": "fi",
+        "\ufb02": "fl",
+        "\ufb03": "ffi",
+        "\ufb04": "ffl",
+        "\ufb05": "st",
+        "\ufb06": "st",
+    }
+)
+_PAGES_RE = re.compile(r"^\s*(\d+)\s*(?:-\s*(\d+)\s*)?$")
+
+
+@functools.lru_cache(maxsize=256)
+def _pdf_page_texts(path: str, size: int, mtime_ns: int) -> tuple[str, ...]:
+    """Extract each page's text once per file version.
+
+    ``size`` and ``mtime_ns`` are part of the cache key so a rewritten file is
+    re-extracted; repeated reads of an unchanged case document cost nothing.
+    """
+    from pypdf import PdfReader
+
+    reader = PdfReader(path)
+    return tuple((page.extract_text() or "").translate(_LIGATURES) for page in reader.pages)
+
+
+def _read_pdf_text(path: Path, *, pages: str | None) -> str:
+    """Render a PDF the way the ``claude-code`` Read tool hands one to the model.
+
+    Claude Code sends the whole document, every page, in one tool result; a
+    text-only model gets the extracted text of each page under a page marker
+    instead. ``pages`` narrows the range with the same ``"3"`` / ``"1-5"``
+    syntax Claude Code's Read accepts.
+    """
+    stat = path.stat()
+    try:
+        texts = _pdf_page_texts(str(path.resolve()), stat.st_size, stat.st_mtime_ns)
+    except Exception as exc:  # pypdf raises many unrelated exception types on bad input
+        return f"ERROR: cannot extract text from PDF {path}: {type(exc).__name__}: {exc}"
+    total = len(texts)
+    first, last = 1, total
+    if pages:
+        match = _PAGES_RE.match(pages)
+        if match is None:
+            return f'ERROR: invalid pages value {pages!r}; use a page number or range such as "2" or "1-3".'
+        first = int(match.group(1))
+        last = int(match.group(2) or first)
+        if first < 1 or last < first or first > total:
+            return f"ERROR: pages {pages!r} is outside {path} ({total} pages)."
+        last = min(last, total)
+    scope = f"{total} pages" if (first, last) == (1, total) else f"pages {first}-{last} of {total}"
+    blocks = [
+        f"--- Page {number} of {total} ---\n{texts[number - 1].strip() or '[no extractable text on this page]'}"
+        for number in range(first, last + 1)
+    ]
+    header = (
+        f"PDF file read: {path} ({stat.st_size / 1024:.1f}KB, {scope}). "
+        "Text extracted page by page; images and layout are not shown."
+    )
+    return header + "\n\n" + "\n\n".join(blocks)
+
+
+def _make_fs_read(logs_dir: Path, *, read_pdf_text: bool = True) -> FunctionTool:
     async def _on(_context: RunContextWrapper, params_str: str) -> Any:
         params = json.loads(params_str)
         path = Path(params["path"])
         offset = params.get("offset")
         limit = params.get("limit")
-        try:
-            text = path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            return f"ERROR: file not found: {path}"
-        except UnicodeDecodeError as exc:
-            return f"ERROR: cannot decode {path} as UTF-8: {exc}"
-        except OSError as exc:
-            return f"ERROR: cannot read {path}: {exc}"
+        is_pdf = False
+        if read_pdf_text:
+            try:
+                with path.open("rb") as handle:
+                    is_pdf = handle.read(len(_PDF_MAGIC)) == _PDF_MAGIC
+            except FileNotFoundError:
+                return f"ERROR: file not found: {path}"
+            except OSError as exc:
+                return f"ERROR: cannot read {path}: {exc}"
+        if is_pdf:
+            text = await asyncio.to_thread(_read_pdf_text, path, pages=params.get("pages"))
+            if text.startswith("ERROR:"):
+                return text
+        else:
+            try:
+                text = path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                return f"ERROR: file not found: {path}"
+            except UnicodeDecodeError as exc:
+                return f"ERROR: cannot decode {path} as UTF-8: {exc}"
+            except OSError as exc:
+                return f"ERROR: cannot read {path}: {exc}"
         if offset is not None or limit is not None:
             lines = text.splitlines(keepends=True)
             start = max(int(offset or 1) - 1, 0)
             end = start + int(limit) if limit is not None else len(lines)
             text = "".join(lines[start:end])
-        return _spill(text, tool_name="local-fs-read", logs_dir=logs_dir)
+        result = _spill(text, tool_name="local-fs-read", logs_dir=logs_dir)
+        if is_pdf and len(text) > _runner.MAX_SINGLE_TOOL_RETURN_CHARS:
+            result += (
+                f" To read this PDF in parts, call local-fs-read on {path} again with "
+                'pages (for example "2-3") or with offset and limit (lines of the extracted text).'
+            )
+        return result
 
+    properties: dict[str, Any] = {
+        "path": {"type": "string", "description": "Absolute path to the file."},
+        "offset": {
+            "type": "integer",
+            "description": "1-indexed first line to include.",
+            "minimum": 1,
+        },
+        "limit": {
+            "type": "integer",
+            "description": "Number of lines to return starting at offset.",
+            "minimum": 1,
+        },
+    }
+    description = "Read a UTF-8 text file. Optionally slice by line: offset is 1-indexed, limit is the number of lines to return."
+    if read_pdf_text:
+        properties["pages"] = {
+            "type": "string",
+            "description": 'PDF only: page or page range to read, such as "2" or "1-3". Default: every page.',
+        }
+        description = (
+            "Read a UTF-8 text file or a PDF. A PDF is returned as the extracted text of "
+            "each page under a page marker; pages selects a page range. Optionally slice by "
+            "line: offset is 1-indexed, limit is the number of lines to return."
+        )
     return FunctionTool(
         name="local-fs-read",
-        description="Read a UTF-8 text file. Optionally slice by line: offset is 1-indexed, limit is the number of lines to return.",
+        description=description,
         params_json_schema={
             "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Absolute path to the file."},
-                "offset": {
-                    "type": "integer",
-                    "description": "1-indexed first line to include.",
-                    "minimum": 1,
-                },
-                "limit": {
-                    "type": "integer",
-                    "description": "Number of lines to return starting at offset.",
-                    "minimum": 1,
-                },
-            },
+            "properties": properties,
             "required": ["path"],
             "additionalProperties": False,
         },
@@ -472,15 +577,17 @@ def build_unknown_tool_sink() -> FunctionTool:
     )
 
 
-def build_local_tools(logs_dir: Path) -> list[FunctionTool]:
+def build_local_tools(logs_dir: Path, *, read_pdf_text: bool = True) -> list[FunctionTool]:
     """Construct the full local-tool set, parameterized on ``logs_dir``.
 
     ``logs_dir`` is used as the parent of ``overlong_tool_outputs/`` for the
-    shared oversize-spill behavior. The returned list is meant to be passed
-    straight to ``Agent(..., tools=...)``.
+    shared oversize-spill behavior. ``read_pdf_text`` lets ``local-fs-read``
+    return the extracted text of PDF case documents; ``False`` restores the
+    UTF-8-only reader of the published baseline. The returned list is meant to
+    be passed straight to ``Agent(..., tools=...)``.
     """
     return [
-        _make_fs_read(logs_dir),
+        _make_fs_read(logs_dir, read_pdf_text=read_pdf_text),
         _make_fs_write(logs_dir),
         _make_fs_edit(logs_dir),
         _make_fs_list(logs_dir),
