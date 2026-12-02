@@ -760,7 +760,13 @@ async def run_agent(instruction: str, mcp_url: str, logs_dir: Path = DEFAULT_LOG
     _install_mcp_tool_name_sanitizer()
     _set_active_tool_guard(guard)
     local_tools = []
-    for tool in build_local_tools(logs_dir):
+    read_pdf_text = os.environ.get("OPENAI_AGENTS_READ_PDF_TEXT", "1").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+    for tool in build_local_tools(logs_dir, read_pdf_text=read_pdf_text):
         if getattr(tool, "name", None) == CLAIM_DONE_TOOL:
             install_claim_done_policy(tool, nudges)
         local_tools.append(guard.wrap(tool))

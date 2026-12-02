@@ -14,6 +14,13 @@
 
 ### Fixes
 
+- `openai-agents`' `local-fs-read` returns the text of a PDF, page by page under page
+  markers, instead of a UTF-8 decode error. Every UM chart document is a PDF, so the open
+  model could not read the chart: chart text reached Qwen in 6 of 49 recorded trials, against
+  51 of 52 for Sonnet on `claude-code`, whose `Read` hands the model the whole PDF. A new
+  `pages` argument (`"2"`, `"1-3"`) narrows the range; `offset`/`limit` slice the extracted
+  lines, and oversize text spills like any other tool output. On by default;
+  `agent_kwargs: {read_pdf_text: false}` restores the UTF-8-only reader of earlier runs.
 - `openai-agents` no longer aborts a trial when the model misnames a tool. Separator
   variants (`local_fs_read`, `chart.get_patient`) resolve to the registered tool, and an
   invented tool name returns an error to the model instead of raising
