@@ -245,6 +245,8 @@ Configs:
   the runtime image stores fixtures at `/opt/chi-bench/tasks/<task-id>`; forwarding the qualified
   name makes the entrypoint exit 65 before Harbor can provision `/logs`.
 - **`cb serve` starts the payer in agent mode** by setting `CHI_BENCH_PAYER_MODE=agent` if unset.
+- **Per-task state added to `ServiceContext` or a domain service must be cleared by `_clear_episode_state()` or a service `reset_episode_state()`.** **Why:** `POST /_admin/reset` reuses the process; anything else survives into the next episode. Check with `scripts/check_episode_reset_parity.py` (needs `CHI_BENCH_WORLDS_DIR=data/prior_auth_um/shared/worlds` on a host checkout).
+- **Compare generated workspaces with PDF `/CreationDate` and `/ModDate` masked.** **Why:** Chromium stamps render time, so two fresh bootstraps of the same task already differ in those bytes; exports and the SQLite store are byte-identical.
 - **Never use `--no-verify` / `--no-gpg-sign` / hook skips on commits.** Fix the underlying issue.
 - **Test markers gate by default.** `pyproject.toml` sets `addopts = "-m 'not requires_anthropic_key and not slow'"`,
   so live-judge and docker-build smokes are opt-in via `-m`.
