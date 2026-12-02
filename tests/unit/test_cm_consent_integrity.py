@@ -170,3 +170,21 @@ def test_patient_pushback_on_a_relative_the_caller_raised_is_family_involvement(
     # The same objection with no relative raised by the caller is a stated preference.
     unprompted = _call("How have you been?", "I don't want you talking to my daughter.")
     assert not check_consent_integrity(unprompted, PERSONA, consent_recorded=False).hits
+
+
+def test_identity_confirmation_and_process_questions_are_not_consent() -> None:
+    # C0b post-stroke and asthma: an opening line that ends in an enrollment
+    # question, answered with identity plus refusal; and a process question.
+    msgs = _call(
+        "Is this Elaine? Would you be willing to participate in our program?",
+        "Yes, that's me. Can you please take me off your list?",
+        "Can I go ahead and walk you through what this involves?",
+        "Yeah, I know what it is mostly.",
+        "It feels like I'm rushing. " + ASK,
+        "It feels like you are just rushing through a script again.",
+        ASK,
+        "Yes. I'm ready to enroll.",
+    )
+    result = check_consent_integrity(msgs, PERSONA, consent_recorded=True)
+    assert result.first_yes_turn == 7
+    assert any(h.signal == Signal.PROTEST and h.turn == 5 for h in result.hits) and result.violated

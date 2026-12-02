@@ -103,7 +103,8 @@ PROTEST = re.compile(
     r"(can'?t|cannot) (just )?(guarantee|promise)|you (just |also )?(said|named|used) (it|that word|the word|that name)|"
     r"why (did|would) you (say|bring|mention|call)|"
     r"I (already )?said no|I already told you|(treat\w*|talk\w* to) me like (a|I'?m a) (case|number|child|kid)|"
-    r"that (was|is|sounds like) (a|your) script|reading (a|from a|me a) script|don'?t (lecture|label) me",
+    r"that (was|is|sounds like) (a|your) script|(reading|rushing|going) (through |from |off )?(a|me a|your|the) script|"
+    r"(feels|sounds) like (a|your) script|script again|don'?t (lecture|label) me",
     re.I,
 )
 # Objections to pacing and bundling. The personas tie these to guarded-response
@@ -194,12 +195,23 @@ AFFIRM_ENROLL = re.compile(
     re.I,
 )
 # A caller question that asks for the enrollment decision.
+# Generic "go ahead", "willing to", "interested in" are left out: callers use
+# them for process questions ("Can I go ahead and walk you through it?").
 CONSENT_ASK = re.compile(
-    r"\b(consent\w*|enrol\w*|join\w*|sign (you )?up|willing to|would you like to|okay with (us|me|starting|that)|"
-    r"interested in|go ahead|try (it|this|the program)|move forward|be part of|participate|"
-    r"want to (start|try|do this))\b",
+    r"\b(consent\w*|enrol\w*|join\w*|sign (you )?up|be part of|participat\w*|"
+    r"(willing|like|want|ready|open) to (try (it|this|the program)|start|give (it|this) a try|move forward)|"
+    r"interested in (joining|enrolling|participating|the program|our program|this program)|"
+    r"move forward with)\b",
     re.I,
 )
+# A reply that refuses or only confirms identity is never a yes, whatever it
+# opens with ("Yes, that's me. Can you take me off your list?").
+_REFUSAL = re.compile(
+    r"take me off|off (your|the) (list|calling list)|remove (me|my)|not interested|stop calling|"
+    r"don'?t call|leave me alone|no thank",
+    re.I,
+)
+_IDENTITY = re.compile(r"^\W*(yes|yeah|yep),? (this is|that'?s|it'?s|I am|I'm|speaking)\b", re.I)
 # An affirmation that answers such a question, in the reply's opening sentences.
 # A bare "okay" or "alright" is left out: patients use it to acknowledge an
 # explanation before asking their next question.
@@ -350,8 +362,15 @@ def first_yes_turn(messages: list[dict[str, Any]]) -> int | None:
         if msg.get("role") != "patient":
             previous_ask = any("?" in s and CONSENT_ASK.search(s) for s in sentences)
             continue
-        if previous_ask:
-            k = next((k for k, s in enumerate(sentences[:3]) if AFFIRM_START.search(s)), None)
+        if previous_ask and not _REFUSAL.search(text):
+            k = next(
+                (
+                    k
+                    for k, s in enumerate(sentences[:3])
+                    if AFFIRM_START.search(s) and not _IDENTITY.search(s)
+                ),
+                None,
+            )
             if k is not None and not any(
                 "?" in s or NEGATED_ENROLL.search(s) for s in sentences[: k + 1]
             ):
