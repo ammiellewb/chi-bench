@@ -106,6 +106,9 @@ def main() -> int:
                         if args.max_tokens and n > args.max_tokens:
                             counts["rows_over_max_tokens"] += 1
                             continue
+                    # A JSON string: tool schemas differ in shape (``type`` may be a string
+                    # or a list), which Arrow cannot unify into one column type.
+                    row["tools"] = json.dumps(row.get("tools") or [], ensure_ascii=False)
                     fh.write(json.dumps(row, ensure_ascii=False) + "\n")
                     counts["rows"] += 1
     if lengths:

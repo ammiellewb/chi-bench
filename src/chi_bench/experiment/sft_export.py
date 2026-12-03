@@ -15,8 +15,10 @@ Two sample units:
   only when no history stubbing is on: stubbing rewrites earlier tool results as the
   episode grows, so the final context is not what earlier turns were generated from.
 
-Rows use prime-rl's SFT columns: ``prompt`` / ``completion`` / ``tools`` (turn), or
-``messages`` / ``tools`` (episode).
+Rows use prime-rl's SFT columns: ``prompt`` / ``completion`` / ``tools`` /
+``message_loss_mask`` (turn), or ``messages`` / ``tools`` (episode). ``meta`` carries the
+server's token counts for the call, which ``scripts/check_sft_render.py`` compares with the
+trainer's rendering.
 """
 
 from __future__ import annotations
@@ -170,12 +172,21 @@ def turn_rows(
         reply = dict(turn.reply)
         if drop_reasoning:
             reply.pop("reasoning_content", None)
+        prompt = template_messages(messages)
         rows.append(
             {
-                "prompt": template_messages(messages),
+                "prompt": prompt,
                 "completion": template_messages([reply]),
                 "tools": tools,
-                "meta": {**episode.meta, "call": turn.index},
+                # prime-rl trains every assistant message a row resolves to unless masked;
+                # earlier turns in the prompt were generated from other contexts.
+                "message_loss_mask": [0] * len(prompt) + [1],
+                "meta": {
+                    **episode.meta,
+                    "call": turn.index,
+                    "server_prompt_tokens": turn.prompt_tokens,
+                    "server_completion_tokens": turn.completion_tokens,
+                },
             }
         )
     return rows
