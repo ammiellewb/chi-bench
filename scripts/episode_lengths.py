@@ -36,19 +36,29 @@ def _text(content: Any) -> str:
 
 
 class Tokenizer:
-    def __init__(self, url: str, model: str) -> None:
+    """Token counts from the policy server's ``/tokenize``, or a local Hugging Face tokenizer."""
+
+    def __init__(self, url: str, model: str, *, local: bool = False) -> None:
         self.url, self.model = url, model
         self.cache: dict[str, int] = {}
+        self._local = None
+        if local:
+            from transformers import AutoTokenizer
+
+            self._local = AutoTokenizer.from_pretrained(model)
 
     def count(self, text: str) -> int:
         if not text:
             return 0
         if text not in self.cache:
-            response = requests.post(
-                self.url, json={"model": self.model, "prompt": text}, timeout=120
-            )
-            response.raise_for_status()
-            self.cache[text] = int(response.json()["count"])
+            if self._local is not None:
+                self.cache[text] = len(self._local(text)["input_ids"])
+            else:
+                response = requests.post(
+                    self.url, json={"model": self.model, "prompt": text}, timeout=120
+                )
+                response.raise_for_status()
+                self.cache[text] = int(response.json()["count"])
         return self.cache[text]
 
 
@@ -108,9 +118,14 @@ def main() -> int:
     parser.add_argument("--tokenize-url", default="http://127.0.0.1:8001/tokenize")
     parser.add_argument("--model", default="Qwen/Qwen3.5-9B")
     parser.add_argument("--out", type=Path)
+    parser.add_argument(
+        "--local-tokenizer",
+        action="store_true",
+        help="Count with the model's Hugging Face tokenizer instead of the server",
+    )
     args = parser.parse_args()
 
-    tok = Tokenizer(args.tokenize_url, args.model)
+    tok = Tokenizer(args.tokenize_url, args.model, local=args.local_tokenizer)
     rows = {}
     for line in (args.run / "episodes.jsonl").read_text().splitlines():
         row = json.loads(line)
