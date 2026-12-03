@@ -33,6 +33,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -512,8 +513,9 @@ def read_output_parameters(page_chars: int, *, search: bool = False) -> dict[str
     if search:
         parameters["properties"]["pattern"] = {
             "type": "string",
-            "description": "Case-insensitive text to find. Returns each matching line with "
-            "its character offset instead of a page; read around a match with offset.",
+            "description": "Case-insensitive regular expression or text to find, such as "
+            "'rotator|shoulder'. Returns each matching line with its character offset "
+            "instead of a page; read around a match with offset.",
         }
     return parameters
 
@@ -540,11 +542,18 @@ _MATCH_LINE_CHARS = 300
 
 
 def search_output(text: str, output_id: str, pattern: str, limit: int) -> str:
-    """Lines of ``text`` containing ``pattern`` (case-insensitive), with character offsets."""
-    needle = pattern.lower()
+    """Lines of ``text`` matching ``pattern``, with character offsets.
+
+    The pattern is a case-insensitive regular expression, because models write grep-style
+    alternations (``rotator|shoulder``); one that does not compile is matched literally.
+    """
+    try:
+        matcher = re.compile(pattern, re.IGNORECASE)
+    except re.error:
+        matcher = re.compile(re.escape(pattern), re.IGNORECASE)
     lines, offset, shown, total = [], 0, 0, 0
     for line in text.splitlines(keepends=True):
-        if needle in line.lower():
+        if matcher.search(line):
             total += 1
             entry = f"@{offset}: {line.strip()[:_MATCH_LINE_CHARS]}"
             if shown + len(entry) <= limit:
@@ -552,7 +561,7 @@ def search_output(text: str, output_id: str, pattern: str, limit: int) -> str:
                 shown += len(entry) + 1
         offset += len(line)
     head = (
-        f'[Output {output_id}: {total} line(s) contain "{pattern}"'
+        f'[Output {output_id}: {total} line(s) match "{pattern}"'
         + (f", first {len(lines)} shown" if len(lines) < total else "")
         + f"; {len(text)} characters in all. @N is the line's character offset.]"
     )

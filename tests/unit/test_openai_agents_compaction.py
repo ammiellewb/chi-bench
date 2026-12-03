@@ -281,8 +281,9 @@ def test_search_finds_the_needle_a_cap_hides_and_the_markers_say_so() -> None:
     assert "shoulder" not in searchable[-1]["content"]  # the needle is past the cap
     store = ToolOutputStore()
     store.observe(messages)
-    found = read_output_page(store, "c1", 0, 2000, pattern="SHOULDER")
-    assert found.startswith('[Output c1: 1 line(s) contain "SHOULDER"')
+    found = read_output_page(store, "c1", 0, 2000, pattern="rotator|SHOULDER")
+    assert found.startswith('[Output c1: 1 line(s) match "rotator|SHOULDER"')
+    assert "0 line(s)" in read_output_page(store, "c1", 0, 2000, pattern="(shoulder")  # no re.error
     offset = int(found.split("\n")[1].split(":")[0].lstrip("@"))
     assert queue[offset:].startswith('  "procedure": "shoulder arthroscopy"')
     stub = compact_messages(
