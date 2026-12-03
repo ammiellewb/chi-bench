@@ -36,6 +36,12 @@ from pathlib import Path
 from typing import Any
 
 from chi_bench.experiment.agents.nemotron_tool_protocol import NEMOTRON_ULTRA_256K_MODEL
+from chi_bench.experiment.agents.openai_agents_compaction import (
+    EXTENSION_KEY,
+    CompactingTransport,
+    CompactionSpec,
+    ToolOutputStore,
+)
 from chi_bench.experiment.agents.openai_agents_resilience import (
     CLAIM_DONE_TOOL,
     DEFAULT_HANDBOOK_ROOT,
@@ -722,22 +728,25 @@ class ExchangeRecorder:
     The SDK resends the whole history on every call; a request whose messages extend the
     previous request's stores only the new tail (``prefix`` = messages reused), and the tool
     list only when it changes, so an episode costs about one copy of its final context.
+
+    Under compaction the logged messages and tools stay the SDK's uncompacted ones (an
+    append-only history, so prefix compression still works); each record adds the SHA-256
+    of the compacted request actually sent, and the spec is logged once, so the exporter
+    rebuilds every sent context and proves it equal.
     """
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, spec: CompactionSpec | None = None) -> None:
         self.path = path
+        self.spec = spec if spec is not None and spec.active else None
+        self._spec_logged = False
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._previous: list[Any] = []
         self._tools_digest: str | None = None
         self._index = 0
         self._sent: dict[int, float] = {}
 
-    def client(self) -> Any:
-        import httpx
-        from openai import AsyncOpenAI
-
-        hooks = {"request": [self._on_request], "response": [self._on_response]}
-        return AsyncOpenAI(http_client=httpx.AsyncClient(event_hooks=hooks, timeout=600.0))
+    def hooks(self) -> dict[str, list[Any]]:
+        return {"request": [self._on_request], "response": [self._on_response]}
 
     async def _on_request(self, request: Any) -> None:
         self._sent[id(request)] = time.time()
@@ -777,11 +786,41 @@ class ExchangeRecorder:
             record["tools"] = tools
             self._tools_digest = digest
         record["tools_sha256"] = digest
+        if self.spec is not None:
+            if not self._spec_logged:
+                record["compaction_spec"] = self.spec.to_dict()
+                self._spec_logged = True
+            record["compaction"] = request.extensions.get(EXTENSION_KEY)
         record["response"] = reply
         self._previous = messages
         self._index += 1
         with self.path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+
+
+def build_openai_client(
+    *,
+    exchange_log: Path | None,
+    spec: CompactionSpec,
+    store: ToolOutputStore,
+    inner_transport: Any = None,
+) -> Any | None:
+    """Chat Completions client with the exchange log and, when active, wire compaction.
+
+    ``None`` when neither is on, so the SDK keeps its default client.
+    """
+    if exchange_log is None and not spec.active:
+        return None
+    import httpx
+    from openai import AsyncOpenAI
+
+    transport = inner_transport
+    if spec.active:
+        transport = CompactingTransport(spec, store, inner=inner_transport)
+    hooks = ExchangeRecorder(exchange_log, spec).hooks() if exchange_log is not None else {}
+    return AsyncOpenAI(
+        http_client=httpx.AsyncClient(event_hooks=hooks, timeout=600.0, transport=transport)
+    )
 
 
 def _env_int(name: str, default: int = 0) -> int:
@@ -851,7 +890,15 @@ async def run_agent(instruction: str, mcp_url: str, logs_dir: Path = DEFAULT_LOG
         "no",
         "off",
     }
-    for tool in build_local_tools(logs_dir, read_pdf_text=read_pdf_text):
+    compaction = CompactionSpec.from_env()
+    output_store = ToolOutputStore()
+    if compaction.active and api_mode != "chat_completions":
+        raise SystemExit("context compaction needs OPENAI_AGENTS_API_MODE=chat_completions")
+    for tool in build_local_tools(
+        logs_dir,
+        read_pdf_text=read_pdf_text,
+        read_output=(output_store, compaction) if compaction.rereads else None,
+    ):
         if getattr(tool, "name", None) == CLAIM_DONE_TOOL:
             install_claim_done_policy(tool, nudges)
         local_tools.append(guard.wrap(tool))
@@ -879,12 +926,21 @@ async def run_agent(instruction: str, mcp_url: str, logs_dir: Path = DEFAULT_LOG
     )
     run_config = RunConfig(model_provider=provider)
     exchange_log = os.environ.get(EXCHANGE_LOG_ENV)
-    if exchange_log and not is_tinker_chat:
+    if compaction.active and is_tinker_chat:
+        raise SystemExit("context compaction is not supported on the Tinker route")
+    client = (
+        None
+        if is_tinker_chat
+        else build_openai_client(
+            exchange_log=Path(exchange_log) if exchange_log else None,
+            spec=compaction,
+            store=output_store,
+        )
+    )
+    if client is not None:
         from agents import set_default_openai_client
 
-        set_default_openai_client(
-            ExchangeRecorder(Path(exchange_log)).client(), use_for_tracing=False
-        )
+        set_default_openai_client(client, use_for_tracing=False)
 
     async with (
         MCPServerStreamableHttp(
@@ -922,6 +978,7 @@ async def run_agent(instruction: str, mcp_url: str, logs_dir: Path = DEFAULT_LOG
             f"empty_reply_retries={nudges.empty_reply_retries}; "
             f"completion_checks={nudges.completion_checks}"
         )
+        print(f"Compaction: {json.dumps(compaction.to_dict()) if compaction.active else '<off>'}")
         print("---")
 
         error: str | None = None

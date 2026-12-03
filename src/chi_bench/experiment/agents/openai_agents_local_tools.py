@@ -2,8 +2,8 @@
 
 These give the OpenAI agent the same baseline filesystem + shell capability
 that ``claude-code`` / ``codex`` / ``deepagents`` already provide via their
-CLIs. All eight tools are installed unconditionally on every run; there is
-no CLI flag to toggle them.
+CLIs. All eight tools are installed unconditionally on every run; a ninth,
+``local-read_tool_output``, joins them only when context compaction is on.
 
 ``local-fs-read`` returns the extracted text of a PDF, page by page, where
 the ``claude-code`` Read tool hands the model the document itself; without it
@@ -36,6 +36,15 @@ from typing import Any
 from agents.tool import FunctionTool, RunContextWrapper
 
 from chi_bench.experiment.agents import openai_agents_runner as _runner
+from chi_bench.experiment.agents.openai_agents_compaction import (
+    READ_OUTPUT_DESCRIPTION,
+    READ_OUTPUT_TOOL,
+    CompactionSpec,
+    ToolOutputStore,
+    page_chars,
+    read_output_page,
+    read_output_parameters,
+)
 from chi_bench.experiment.agents.openai_agents_resilience import UNKNOWN_TOOL_SINK
 
 
@@ -577,16 +586,42 @@ def build_unknown_tool_sink() -> FunctionTool:
     )
 
 
-def build_local_tools(logs_dir: Path, *, read_pdf_text: bool = True) -> list[FunctionTool]:
+def _make_read_tool_output(store: ToolOutputStore, spec: CompactionSpec) -> FunctionTool:
+    page = page_chars(spec)
+
+    async def _on(_context: RunContextWrapper, params_str: str) -> Any:
+        params = json.loads(params_str or "{}")
+        length = min(int(params.get("length") or page), page)
+        return read_output_page(
+            store, str(params.get("output_id", "")), int(params.get("offset") or 0), length
+        )
+
+    return FunctionTool(
+        name=READ_OUTPUT_TOOL,
+        description=READ_OUTPUT_DESCRIPTION,
+        params_json_schema=read_output_parameters(page),
+        on_invoke_tool=_on,
+        strict_json_schema=False,
+    )
+
+
+def build_local_tools(
+    logs_dir: Path,
+    *,
+    read_pdf_text: bool = True,
+    read_output: tuple[ToolOutputStore, CompactionSpec] | None = None,
+) -> list[FunctionTool]:
     """Construct the full local-tool set, parameterized on ``logs_dir``.
 
     ``logs_dir`` is used as the parent of ``overlong_tool_outputs/`` for the
     shared oversize-spill behavior. ``read_pdf_text`` lets ``local-fs-read``
     return the extracted text of PDF case documents; ``False`` restores the
     UTF-8-only reader of the published baseline. The returned list is meant to
-    be passed straight to ``Agent(..., tools=...)``.
+    be passed straight to ``Agent(..., tools=...)``. ``read_output`` adds
+    ``local-read_tool_output``, which pages tool results that context compaction truncated
+    or removed; it is only present when compaction can hide output.
     """
-    return [
+    tools = [
         _make_fs_read(logs_dir, read_pdf_text=read_pdf_text),
         _make_fs_write(logs_dir),
         _make_fs_edit(logs_dir),
@@ -596,3 +631,6 @@ def build_local_tools(logs_dir: Path, *, read_pdf_text: bool = True) -> list[Fun
         _tool_sleep,
         _tool_claim_done,
     ]
+    if read_output is not None:
+        tools.append(_make_read_tool_output(*read_output))
+    return tools

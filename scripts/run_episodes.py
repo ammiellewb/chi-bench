@@ -46,6 +46,12 @@ from typing import Any
 import requests
 
 from chi_bench.experiment import training_split
+from chi_bench.experiment.agents.openai_agents_compaction import (
+    COMPACTION_ENV,
+    READ_OUTPUT_TOOL,
+    CompactionSpec,
+    stage_menu,
+)
 from chi_bench.experiment.episodes import (
     Track,
     load_exchanges,
@@ -62,6 +68,7 @@ RUNNER_MODULES = (
     "chi_bench/experiment/agents/openai_agents_runner.py",
     "chi_bench/experiment/agents/openai_agents_local_tools.py",
     "chi_bench/experiment/agents/openai_agents_resilience.py",
+    "chi_bench/experiment/agents/openai_agents_compaction.py",
     "chi_bench/experiment/agents/nemotron_tinker_model.py",
     "chi_bench/experiment/agents/nemotron_tool_protocol.py",
 )
@@ -280,6 +287,9 @@ def _sandbox_argv(
         env["OPENAI_AGENTS_EXTRA_BODY"] = args.extra_body
     if args.mechanisms:
         env["OPENAI_AGENTS_MECHANISMS"] = args.mechanisms
+    compaction = compaction_spec(args, spec.task_id)
+    if compaction.active:
+        env[COMPACTION_ENV] = json.dumps(compaction.to_dict())
     argv += ["--chdir", "/workspace", "--clearenv"]
     for key, value in env.items():
         argv += ["--setenv", key, value]
@@ -290,6 +300,18 @@ def _sandbox_argv(
         "--logs-dir", "/logs/agent",
     ]  # fmt: skip
     return argv
+
+
+def compaction_spec(args: argparse.Namespace, task_id: str) -> CompactionSpec:
+    """The episode's context compaction; inactive (CHI-Bench's own context) by default."""
+    menu = args.compaction_menu
+    return CompactionSpec(
+        tool_menu=stage_menu(task_stratum(task_id)) if menu == "stage" else None,
+        trim_schemas=menu in {"trim", "stage"},
+        output_cap=args.compaction_cap,
+        keep_last_turns=args.compaction_keep_last,
+        label=args.compaction_label,
+    )
 
 
 def _task_dir(args: argparse.Namespace, spec: EpisodeSpec) -> Path:
@@ -423,6 +445,19 @@ def run_episode(args: argparse.Namespace, server: Server, spec: EpisodeSpec) -> 
         )
     )
     row.update(conversation["stats"])
+    compaction = compaction_spec(args, spec.task_id)
+    if compaction.active:
+        menu = set(compaction.tool_menu) if compaction.tool_menu is not None else None
+        called = [
+            (call.get("function") or {}).get("name")
+            for message in conversation["messages"]
+            if message.get("role") == "assistant"
+            for call in message.get("tool_calls") or []
+        ]
+        row["compaction"] = compaction.to_dict()
+        row["compaction_sha256"] = compaction.sha256()
+        row["reread_calls"] = sum(name == READ_OUTPUT_TOOL for name in called)
+        row["off_menu_calls"] = sum(name not in menu for name in called) if menu is not None else 0
 
     try:
         exported_bytes = server.get_bytes("/export")
@@ -573,6 +608,21 @@ def main() -> int:
     parser.add_argument("--max-turns-pa", type=int, default=80)
     parser.add_argument("--max-turns-cm", type=int, default=120)
     parser.add_argument("--max-tool-return-chars", type=int, default=100_000)
+    parser.add_argument(
+        "--compaction-menu",
+        choices=["all", "trim", "stage"],
+        help="Tool list sent to the policy: all, all with trimmed schemas, or stage-scoped "
+        "and trimmed. Unset with no cap and no stubbing = CHI-Bench's own context.",
+    )
+    parser.add_argument(
+        "--compaction-cap", type=int, default=0, help="Tool-output cap in characters; 0 = off"
+    )
+    parser.add_argument(
+        "--compaction-keep-last",
+        type=int,
+        help="Stub tool results older than the last N tool-calling turns; unset = full history",
+    )
+    parser.add_argument("--compaction-label", default="")
     parser.add_argument("--agent-timeout", type=int, default=1800)
     parser.add_argument("--verifier-timeout", type=int, default=1200)
     parser.add_argument("--judge-base-url", required=True)
