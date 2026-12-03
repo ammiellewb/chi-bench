@@ -267,3 +267,26 @@ async def test_no_compaction_and_no_log_keeps_the_sdk_default_client(tmp_path: P
         build_openai_client(exchange_log=None, spec=CompactionSpec(), store=ToolOutputStore())
         is None
     )
+
+
+def test_search_finds_the_needle_a_cap_hides_and_the_markers_say_so() -> None:
+    queue = "".join(
+        f'  "case_id": "CASE-{i:04d}",\n  "procedure": "{"shoulder arthroscopy" if i == 230 else "cataract"}",\n'
+        for i in range(400)
+    )
+    messages = _history([("c1", "payer_intake_hub__list_intake_queue", queue)])
+    plain = compact_messages(messages, CompactionSpec(output_cap=2000))[-1]["content"]
+    searchable = compact_messages(messages, CompactionSpec(output_cap=2000, search=True))
+    assert "pattern" not in plain and "or with a pattern" in searchable[-1]["content"]
+    assert "shoulder" not in searchable[-1]["content"]  # the needle is past the cap
+    store = ToolOutputStore()
+    store.observe(messages)
+    found = read_output_page(store, "c1", 0, 2000, pattern="SHOULDER")
+    assert found.startswith('[Output c1: 1 line(s) contain "SHOULDER"')
+    offset = int(found.split("\n")[1].split(":")[0].lstrip("@"))
+    assert queue[offset:].startswith('  "procedure": "shoulder arthroscopy"')
+    stub = compact_messages(
+        _history([("c1", "read", BIG)], [("c2", "read", BIG)]),
+        CompactionSpec(keep_last_turns=1, search=True),
+    )
+    assert "or with a pattern" in [m for m in stub if m.get("tool_call_id") == "c1"][0]["content"]

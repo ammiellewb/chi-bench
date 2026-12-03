@@ -18,6 +18,9 @@ Four knobs, all off by default (an inactive spec leaves the request untouched):
   marker naming ``local-read_tool_output``, which pages the full text by character offset.
 - ``keep_last_turns``: tool results older than the last N tool-calling turns are replaced
   by a one-line stub naming the tool, its arguments and the same re-read path.
+- ``search``: the re-read tool also takes a ``pattern`` and returns the matching lines with
+  their offsets, and markers and stubs say so. Paging alone cannot find one case in a
+  72k-character queue listing without reading all of it.
 
 Tool-message content given as text parts is joined with ``"\\n"`` (vLLM's rendering of a
 text-only part list) whenever the spec is active, so the inference server and the trainer
@@ -55,6 +58,7 @@ class CompactionSpec:
     output_cap: int = 0
     keep_last_turns: int | None = None
     stub_min_chars: int = DEFAULT_STUB_MIN_CHARS
+    search: bool = False
     version: int = SPEC_VERSION
     label: str = field(default="", compare=False)
 
@@ -97,6 +101,7 @@ class CompactionSpec:
             output_cap=int(data.get("output_cap") or 0),
             keep_last_turns=int(keep) if keep is not None else None,
             stub_min_chars=int(data.get("stub_min_chars", DEFAULT_STUB_MIN_CHARS)),
+            search=bool(data.get("search", False)),
             version=int(data.get("version", SPEC_VERSION)),
             label=str(data.get("label", "")),
         )
@@ -357,7 +362,18 @@ def _args_preview(arguments: Any) -> str:
     return arguments
 
 
-def cap_text(text: str, *, cap: int, output_id: str) -> str:
+def _reread_hint(output_id: str, *, offset: int | None, search: bool) -> str:
+    where = f" and offset {offset}" if offset is not None else ""
+    verb = "to read more" if offset is not None else "to read it again"
+    if search:
+        return (
+            f'Call {READ_OUTPUT_TOOL} with output_id "{output_id}"{where} {verb}, or with a '
+            "pattern to find the lines that contain it."
+        )
+    return f'Call {READ_OUTPUT_TOOL} with output_id "{output_id}"{where} {verb}.'
+
+
+def cap_text(text: str, *, cap: int, output_id: str, search: bool = False) -> str:
     """Head of ``text`` cut at a line break near ``cap``, plus the re-read marker."""
     if len(text) <= cap:
         return text
@@ -366,16 +382,20 @@ def cap_text(text: str, *, cap: int, output_id: str) -> str:
     cut = newline + 1 if newline >= cap * 3 // 4 else cap
     return (
         text[:cut]
-        + f"\n[Tool output truncated: showing characters 1-{cut} of {len(text)}. Call "
-        + f'{READ_OUTPUT_TOOL} with output_id "{output_id}" and offset {cut} to read more.]'
+        + f"\n[Tool output truncated: showing characters 1-{cut} of {len(text)}. "
+        + _reread_hint(output_id, offset=cut, search=search)
+        + "]"
     )
 
 
-def stub_text(*, name: str, arguments: Any, length: int, output_id: str) -> str:
+def stub_text(
+    *, name: str, arguments: Any, length: int, output_id: str, search: bool = False
+) -> str:
     return (
         f"[Earlier tool result removed from context: {name}({_args_preview(arguments)}) "
-        f"returned {length} characters. Call {READ_OUTPUT_TOOL} with output_id "
-        f'"{output_id}" to read it again.]'
+        f"returned {length} characters. "
+        + _reread_hint(output_id, offset=None, search=search)
+        + "]"
     )
 
 
@@ -415,9 +435,15 @@ def compact_messages(messages: list[dict[str, Any]], spec: CompactionSpec) -> li
             and turn_of_result[index] < stub_before
             and len(text) >= spec.stub_min_chars
         ):
-            text = stub_text(name=name, arguments=arguments, length=len(text), output_id=output_id)
+            text = stub_text(
+                name=name,
+                arguments=arguments,
+                length=len(text),
+                output_id=output_id,
+                search=spec.search,
+            )
         elif spec.output_cap and name != READ_OUTPUT_TOOL:
-            text = cap_text(text, cap=spec.output_cap, output_id=output_id)
+            text = cap_text(text, cap=spec.output_cap, output_id=output_id, search=spec.search)
         if text != message.get("content"):
             message = {**message, "content": text}
         out.append(message)
@@ -460,8 +486,8 @@ READ_OUTPUT_DESCRIPTION = (
 )
 
 
-def read_output_parameters(page_chars: int) -> dict[str, Any]:
-    return {
+def read_output_parameters(page_chars: int, *, search: bool = False) -> dict[str, Any]:
+    parameters: dict[str, Any] = {
         "type": "object",
         "properties": {
             "output_id": {
@@ -483,6 +509,13 @@ def read_output_parameters(page_chars: int) -> dict[str, Any]:
         "required": ["output_id"],
         "additionalProperties": False,
     }
+    if search:
+        parameters["properties"]["pattern"] = {
+            "type": "string",
+            "description": "Case-insensitive text to find. Returns each matching line with "
+            "its character offset instead of a page; read around a match with offset.",
+        }
+    return parameters
 
 
 def page_chars(spec: CompactionSpec) -> int:
@@ -497,19 +530,53 @@ def read_output_tool_schema(spec: CompactionSpec) -> dict[str, Any]:
         "function": {
             "name": READ_OUTPUT_TOOL,
             "description": READ_OUTPUT_DESCRIPTION,
-            "parameters": read_output_parameters(page_chars(spec)),
+            "parameters": read_output_parameters(page_chars(spec), search=spec.search),
             "strict": False,
         },
     }
 
 
-def read_output_page(store: ToolOutputStore, output_id: str, offset: int, length: int) -> str:
+_MATCH_LINE_CHARS = 300
+
+
+def search_output(text: str, output_id: str, pattern: str, limit: int) -> str:
+    """Lines of ``text`` containing ``pattern`` (case-insensitive), with character offsets."""
+    needle = pattern.lower()
+    lines, offset, shown, total = [], 0, 0, 0
+    for line in text.splitlines(keepends=True):
+        if needle in line.lower():
+            total += 1
+            entry = f"@{offset}: {line.strip()[:_MATCH_LINE_CHARS]}"
+            if shown + len(entry) <= limit:
+                lines.append(entry)
+                shown += len(entry) + 1
+        offset += len(line)
+    head = (
+        f'[Output {output_id}: {total} line(s) contain "{pattern}"'
+        + (f", first {len(lines)} shown" if len(lines) < total else "")
+        + f"; {len(text)} characters in all. @N is the line's character offset.]"
+    )
+    if not total:
+        return head
+    return head + "\n" + "\n".join(lines)
+
+
+def read_output_page(
+    store: ToolOutputStore,
+    output_id: str,
+    offset: int,
+    length: int,
+    *,
+    pattern: str | None = None,
+) -> str:
     text = store.get(output_id)
     if text is None:
         return (
             f'ERROR: no tool output with output_id "{output_id}". Use the id quoted in a '
             "truncation marker or an earlier-result stub."
         )
+    if pattern:
+        return search_output(text, output_id, pattern, max(1, length))
     offset = max(0, offset)
     if offset >= len(text):
         return f'ERROR: offset {offset} is past the end of output "{output_id}" ({len(text)} characters).'
@@ -589,6 +656,7 @@ __all__ = [
     "read_output_page",
     "read_output_parameters",
     "read_output_tool_schema",
+    "search_output",
     "READ_OUTPUT_DESCRIPTION",
     "request_sha256",
     "stage_menu",

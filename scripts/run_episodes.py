@@ -310,6 +310,7 @@ def compaction_spec(args: argparse.Namespace, task_id: str) -> CompactionSpec:
         trim_schemas=menu in {"trim", "stage"},
         output_cap=args.compaction_cap,
         keep_last_turns=args.compaction_keep_last,
+        search=args.compaction_search,
         label=args.compaction_label,
     )
 
@@ -621,6 +622,11 @@ def main() -> int:
         "--compaction-keep-last",
         type=int,
         help="Stub tool results older than the last N tool-calling turns; unset = full history",
+    )
+    parser.add_argument(
+        "--compaction-search",
+        action="store_true",
+        help="The re-read tool also searches an output by pattern",
     )
     parser.add_argument("--compaction-label", default="")
     parser.add_argument("--agent-timeout", type=int, default=1800)

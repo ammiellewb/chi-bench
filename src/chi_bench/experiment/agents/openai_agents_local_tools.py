@@ -592,14 +592,19 @@ def _make_read_tool_output(store: ToolOutputStore, spec: CompactionSpec) -> Func
     async def _on(_context: RunContextWrapper, params_str: str) -> Any:
         params = json.loads(params_str or "{}")
         length = min(int(params.get("length") or page), page)
+        pattern = params.get("pattern") if spec.search else None
         return read_output_page(
-            store, str(params.get("output_id", "")), int(params.get("offset") or 0), length
+            store,
+            str(params.get("output_id", "")),
+            int(params.get("offset") or 0),
+            length,
+            pattern=str(pattern) if pattern else None,
         )
 
     return FunctionTool(
         name=READ_OUTPUT_TOOL,
         description=READ_OUTPUT_DESCRIPTION,
-        params_json_schema=read_output_parameters(page),
+        params_json_schema=read_output_parameters(page, search=spec.search),
         on_invoke_tool=_on,
         strict_json_schema=False,
     )
