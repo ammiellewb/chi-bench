@@ -424,7 +424,17 @@ def run_episode(args: argparse.Namespace, server: Server, spec: EpisodeSpec) -> 
     )
     row.update(conversation["stats"])
 
-    exported_bytes = server.get_bytes("/export")
+    try:
+        exported_bytes = server.get_bytes("/export")
+    except requests.HTTPError as exc:
+        # The agent can leave a state the simulator cannot export (seen: an intake queue
+        # entry pointing at a case id that does not exist). A Docker trial is unscorable
+        # the same way, so the episode is kept, unscored, rather than retried.
+        row["exceptions"].append(f"export failed: {exc}")
+        row["export_failed"] = True
+        row["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        (episode_dir / "episode.json").write_text(json.dumps(row, indent=2))
+        return row
     exported_path = verifier_dir / "exported_state_input.json"
     exported_path.write_bytes(exported_bytes)
     exported = json.loads(exported_bytes)
