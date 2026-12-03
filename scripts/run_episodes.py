@@ -45,6 +45,7 @@ from typing import Any
 
 import requests
 
+from chi_bench.experiment import training_split
 from chi_bench.experiment.episodes import (
     Track,
     load_exchanges,
@@ -355,6 +356,8 @@ def run_episode(args: argparse.Namespace, server: Server, spec: EpisodeSpec) -> 
         "attempt": spec.attempt,
         "track": spec.track.value,
         "stratum": task_stratum(spec.task_id),
+        "split": training_split.split_side(spec.task_id).value,
+        "split_fingerprint": training_split.fingerprint(),
         "worker": server.index,
         "model": args.model,
         "label": args.label,
@@ -515,6 +518,8 @@ def _select_tasks(args: argparse.Namespace) -> list[str]:
     if args.tasks_file:
         tasks += [line.strip() for line in args.tasks_file.read_text().splitlines()]
     tasks = [t for t in dict.fromkeys(tasks) if t and not t.startswith("#")]
+    if args.split:
+        tasks = [t for t in tasks if training_split.split_side(t).value == args.split]
     if not tasks:
         raise SystemExit("no tasks selected")
     return tasks
@@ -542,6 +547,11 @@ def main() -> int:
     parser.add_argument("--task", action="append", help="Task id (repeatable)")
     parser.add_argument("--track", action="append", choices=[t.value for t in Track])
     parser.add_argument("--tasks-file", type=Path)
+    parser.add_argument(
+        "--split",
+        choices=[side.value for side in training_split.SplitSide],
+        help="Keep only the selected tasks on this side of the fixed C2 split",
+    )
     parser.add_argument("--attempts", type=int, default=1)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--port-base", type=int, default=18100)
