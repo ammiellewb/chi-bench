@@ -561,7 +561,12 @@ def main() -> int:
     parser.add_argument("--no-judge", dest="judge", action="store_false")
     parser.add_argument("--handbook", type=Path)
     parser.add_argument("--label", default="")
-    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--resume", action="store_true", help="Skip episodes already recorded")
+    parser.add_argument(
+        "--retry-errors",
+        action="store_true",
+        help="With --resume, rerun episodes whose last row is a harness error",
+    )
     args = parser.parse_args()
 
     args.out = args.out.resolve()
@@ -588,7 +593,11 @@ def main() -> int:
     if args.resume and summary_path.is_file():
         for line in summary_path.read_text().splitlines():
             row = json.loads(line)
-            done.add(f"{row['task']}/a{row['attempt']}")
+            key = f"{row['task']}/a{row['attempt']}"
+            if args.retry_errors and row.get("harness_error"):
+                done.discard(key)
+            else:
+                done.add(key)
     pending: queue.Queue[EpisodeSpec] = queue.Queue()
     for spec in specs:
         if spec.key not in done:
