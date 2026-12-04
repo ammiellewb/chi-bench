@@ -14,6 +14,13 @@ Routes, one per upstream (the path prefix selects it):
   ``AZURE_FOUNDRY_TOKEN_EXPIRES_ON``). Entra tokens live about an hour, so the file is
   re-read whenever it changes and the operator refreshes it while a run is in flight.
 
+Foundry's reasoning deployments refuse function tools on Chat Completions unless reasoning
+is off, and the runner's compaction and exchange log only speak Chat Completions. So by
+default (``--foundry-api responses``) the proxy translates each Chat Completions request
+to a stateless Responses request (``store: false``) and the reply back. Reasoning items
+come back encrypted; the proxy keeps them by the turn's first tool-call id and replays them
+ahead of that turn, as the Responses API expects for multi-turn tool use.
+
 Gemini function calling carries an opaque thought signature on each tool call that must
 come back verbatim on the next request. The Agents SDK drops unknown tool-call fields when
 it rebuilds history, so the proxy keeps the signatures by tool-call id, strips them from
@@ -73,7 +80,157 @@ class Upstream:
     prices: Prices
     episode: int = 0
     episode_cost: float = 0.0
+    # Gemini thought signatures by tool-call id; Responses reasoning items by the first
+    # tool-call id of the turn that produced them.
     signatures: dict[str, Any] = field(default_factory=dict)
+    reasoning: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    last_effort: str | None = None
+
+
+def _text(content: Any) -> str:
+    """Chat message content (a string or a list of parts) as plain text."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            part.get("text") or "" if isinstance(part, dict) else str(part) for part in content
+        )
+    return "" if content is None else str(content)
+
+
+def chat_to_responses(
+    body: dict[str, Any], upstream: Upstream, effort: str | None
+) -> dict[str, Any]:
+    """A Chat Completions request as a stateless Responses request."""
+    items: list[dict[str, Any]] = []
+    for message in body.get("messages") or []:
+        role = message.get("role")
+        if role == "tool":
+            items.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": message.get("tool_call_id"),
+                    "output": _text(message.get("content")),
+                }
+            )
+            continue
+        if role == "assistant":
+            calls = message.get("tool_calls") or []
+            if calls:
+                items.extend(upstream.reasoning.get(calls[0].get("id"), []))
+            if text := _text(message.get("content")):
+                items.append({"type": "message", "role": "assistant", "content": text})
+            for call in calls:
+                function = call.get("function") or {}
+                items.append(
+                    {
+                        "type": "function_call",
+                        "call_id": call.get("id"),
+                        "name": function.get("name"),
+                        "arguments": function.get("arguments") or "{}",
+                    }
+                )
+            continue
+        items.append({"type": "message", "role": role, "content": _text(message.get("content"))})
+    request: dict[str, Any] = {
+        "model": upstream.model,
+        "input": items,
+        "store": False,
+        "include": ["reasoning.encrypted_content"],
+    }
+    tools = []
+    for tool in body.get("tools") or []:
+        function = tool.get("function") or {}
+        tools.append(
+            {
+                "type": "function",
+                "name": function.get("name"),
+                "description": function.get("description") or "",
+                "parameters": function.get("parameters") or {"type": "object", "properties": {}},
+                # Responses defaults to strict schemas, which MCP tool schemas do not meet.
+                "strict": bool(function.get("strict", False)),
+            }
+        )
+    if tools:
+        request["tools"] = tools
+    choice = body.get("tool_choice")
+    if isinstance(choice, dict):
+        request["tool_choice"] = {
+            "type": "function",
+            "name": (choice.get("function") or {}).get("name"),
+        }
+    elif choice is not None:
+        request["tool_choice"] = choice
+    for key in ("parallel_tool_calls", "temperature", "top_p"):
+        if key in body:
+            request[key] = body[key]
+    if limit := body.get("max_completion_tokens") or body.get("max_tokens"):
+        request["max_output_tokens"] = limit
+    if effort:
+        request["reasoning"] = {"effort": effort}
+    return request
+
+
+def responses_to_chat(reply: dict[str, Any], upstream: Upstream) -> dict[str, Any]:
+    """A Responses reply as a Chat Completions reply; reasoning items are kept for replay."""
+    text: list[str] = []
+    calls: list[dict[str, Any]] = []
+    reasoning: list[dict[str, Any]] = []
+    for item in reply.get("output") or []:
+        kind = item.get("type")
+        if kind == "reasoning":
+            reasoning.append(item)
+        elif kind == "message":
+            text += [
+                p.get("text") or ""
+                for p in item.get("content") or []
+                if p.get("type") == "output_text"
+            ]
+        elif kind == "function_call":
+            calls.append(
+                {
+                    "id": item.get("call_id"),
+                    "type": "function",
+                    "function": {
+                        "name": item.get("name"),
+                        "arguments": item.get("arguments") or "{}",
+                    },
+                }
+            )
+    if calls and reasoning:
+        upstream.reasoning[calls[0]["id"]] = reasoning
+    upstream.last_effort = (reply.get("reasoning") or {}).get("effort")
+    message: dict[str, Any] = {"role": "assistant", "content": "".join(text) or None}
+    if calls:
+        message["tool_calls"] = calls
+    incomplete = reply.get("status") == "incomplete"
+    usage = reply.get("usage") or {}
+    return {
+        "id": reply.get("id"),
+        "object": "chat.completion",
+        "created": int(reply.get("created_at") or time.time()),
+        "model": reply.get("model"),
+        "choices": [
+            {
+                "index": 0,
+                "message": message,
+                "finish_reason": "length" if incomplete else ("tool_calls" if calls else "stop"),
+            }
+        ],
+        "usage": {
+            "prompt_tokens": usage.get("input_tokens", 0),
+            "completion_tokens": usage.get("output_tokens", 0),
+            "total_tokens": usage.get("total_tokens", 0),
+            "prompt_tokens_details": {
+                "cached_tokens": (usage.get("input_tokens_details") or {}).get("cached_tokens", 0)
+            },
+            "completion_tokens_details": {
+                "reasoning_tokens": (usage.get("output_tokens_details") or {}).get(
+                    "reasoning_tokens", 0
+                )
+            },
+        },
+    }
 
 
 class Credentials:
@@ -132,9 +289,12 @@ class Proxy:
             "gemini": Upstream("gemini", args.gemini_model, Prices(*args.gemini_prices)),
             "foundry": Upstream("foundry", args.foundry_deployment, Prices(*args.foundry_prices)),
         }
+        self.foundry_api = args.foundry_api
+        self.foundry_effort = args.foundry_reasoning_effort
         self.ledger = args.ledger
         self.total_cap = args.total_cap
         self.episode_cap = args.episode_cap
+        self.last_episode_start = getattr(args, "last_episode_start", None)
         self.lock = threading.Lock()
         self.total = 0.0
         if self.ledger.is_file():
@@ -155,6 +315,8 @@ class Proxy:
         messages = body.get("messages") or []
         with self.lock:
             if not any(m.get("role") == "assistant" for m in messages):
+                if self.last_episode_start and time.time() > self.last_episode_start:
+                    raise BudgetRefused("pilot window: no new episode starts after the cutoff")
                 upstream.episode += 1
                 upstream.episode_cost = 0.0
             bound = upstream.prices.cost(int(raw_len / CHARS_PER_TOKEN), 0, OUTPUT_GUESS_TOKENS)
@@ -187,12 +349,23 @@ class Proxy:
                 headers={"Retry-After": "30"},
                 json={"error": {"message": "proxy: Foundry token expired, awaiting refresh"}},
             )
-        return self.client.post(
-            f"{endpoint}/openai/v1/chat/completions",
+        headers = {"Authorization": f"Bearer {token}"}
+        if self.foundry_api == "chat":
+            return self.client.post(
+                f"{endpoint}/openai/v1/chat/completions",
+                params={"api-version": "preview"},
+                json=body,
+                headers=headers,
+            )
+        response = self.client.post(
+            f"{endpoint}/openai/v1/responses",
             params={"api-version": "preview"},
-            json=body,
-            headers={"Authorization": f"Bearer {token}"},
+            json=chat_to_responses(body, upstream, self.foundry_effort),
+            headers=headers,
         )
+        if response.status_code != 200:
+            return response
+        return httpx.Response(200, json=responses_to_chat(response.json(), upstream))
 
     def meter(self, upstream: Upstream, status: int, reply: Any, latency: float) -> dict[str, Any]:
         usage = (reply.get("usage") or {}) if isinstance(reply, dict) else {}
@@ -228,6 +401,7 @@ class Proxy:
                 "reasoning_tokens": reasoning,
                 "unreported_output_tokens": unreported,
                 "signatures_kept": stripped,
+                "reasoning_effort": upstream.last_effort,
                 "cost": round(cost, 6),
                 "episode_cost": round(upstream.episode_cost, 6),
                 "total_cost": round(self.total, 6),
@@ -328,6 +502,13 @@ def main() -> None:
         "--foundry-prices", type=float, nargs=3, default=(2.0, 0.1, 10.0),
         metavar=("IN", "CACHED_IN", "OUT"), help="$ per M tokens (LiteLLM gpt-6.1-sol)",
     )  # fmt: skip
+    parser.add_argument("--foundry-api", choices=("responses", "chat"), default="responses")
+    parser.add_argument(
+        "--foundry-reasoning-effort", help="Responses reasoning effort; unset = deployment default"
+    )
+    parser.add_argument(
+        "--last-episode-start", type=float, help="Unix time after which a new episode is refused"
+    )
     parser.add_argument("--total-cap", type=float, required=True, help="US dollars, ledger total")
     parser.add_argument("--episode-cap", type=float, required=True, help="US dollars per episode")
     args = parser.parse_args()

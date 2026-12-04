@@ -23,6 +23,8 @@ def _proxy(tmp_path: Path, *, total_cap: float = 25.0, episode_cap: float = 5.0)
         foundry_env=None,
         foundry_deployment="dep",
         foundry_prices=(2.0, 0.1, 10.0),
+        foundry_api="responses",
+        foundry_reasoning_effort=None,
         ledger=tmp_path / "ledger.jsonl",
         total_cap=total_cap,
         episode_cap=episode_cap,
