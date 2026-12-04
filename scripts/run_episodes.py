@@ -27,6 +27,7 @@ export and the verifier outputs. ``chi_bench.experiment.episodes`` reads them ba
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import queue
@@ -49,6 +50,7 @@ from chi_bench.experiment import training_split
 from chi_bench.experiment.agents.openai_agents_compaction import (
     COMPACTION_ENV,
     READ_OUTPUT_TOOL,
+    TEACHER_ADDENDUM_ENV,
     CompactionSpec,
     stage_menu,
 )
@@ -287,6 +289,8 @@ def _sandbox_argv(
         env["OPENAI_AGENTS_EXTRA_BODY"] = args.extra_body
     if args.mechanisms:
         env["OPENAI_AGENTS_MECHANISMS"] = args.mechanisms
+    if args.teacher_addendum_text:
+        env[TEACHER_ADDENDUM_ENV] = args.teacher_addendum_text
     compaction = compaction_spec(args, spec.task_id)
     if compaction.active:
         env[COMPACTION_ENV] = json.dumps(compaction.to_dict())
@@ -388,6 +392,13 @@ def run_episode(args: argparse.Namespace, server: Server, spec: EpisodeSpec) -> 
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "exceptions": [],
     }
+    if args.teacher_addendum_text:
+        # The full text rides with the episode: the SFT exporter strips exactly this suffix.
+        row["teacher_addendum"] = {
+            "path": str(args.teacher_addendum),
+            "sha256": hashlib.sha256(args.teacher_addendum_text.encode("utf-8")).hexdigest(),
+            "text": args.teacher_addendum_text,
+        }
     _, role = TRACK_MCP[spec.track]
     reset = server.post("/_admin/reset", {"task_id": spec.task_id, "agent_role": role})
     row["reset_ms"] = reset["timings"]["total_ms"]
@@ -629,6 +640,12 @@ def main() -> int:
         help="The re-read tool also searches an output by pattern",
     )
     parser.add_argument("--compaction-label", default="")
+    parser.add_argument(
+        "--teacher-addendum",
+        type=Path,
+        help="Teacher-only text appended to the system prompt (distillation sampling). "
+        "Recorded per episode; the SFT exporter removes it unless told to keep it.",
+    )
     parser.add_argument("--agent-timeout", type=int, default=1800)
     parser.add_argument("--verifier-timeout", type=int, default=1200)
     parser.add_argument("--judge-base-url", required=True)
@@ -646,6 +663,9 @@ def main() -> int:
     args = parser.parse_args()
 
     args.out = args.out.resolve()
+    args.teacher_addendum_text = (
+        args.teacher_addendum.read_text().strip() if args.teacher_addendum else ""
+    )
     args.data_root = args.data_root.resolve()
     args.handbook = (
         args.handbook or args.data_root / "skills/managed-care-operations-handbook"

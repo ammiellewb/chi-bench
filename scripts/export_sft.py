@@ -53,6 +53,11 @@ def main() -> int:
     parser.add_argument("--min-reward", type=float, help="Keep episodes with code reward >= this")
     parser.add_argument("--exclude", type=Path, help="File of task/aN episode keys to drop")
     parser.add_argument("--drop-reasoning", action="store_true")
+    parser.add_argument(
+        "--keep-teacher-addendum",
+        action="store_true",
+        help="Keep a teacher-only system-prompt addendum in the samples (default: removed)",
+    )
     parser.add_argument("--tokenizer", help="HF tokenizer id for --max-tokens and length stats")
     parser.add_argument("--max-tokens", type=int)
     args = parser.parse_args()
@@ -86,9 +91,17 @@ def main() -> int:
                     continue
                 episode.meta.update(task=task, split=side, run=str(run))
                 if args.unit == "turn":
-                    rows = turn_rows(episode, drop_reasoning=args.drop_reasoning)
+                    rows = turn_rows(
+                        episode,
+                        drop_reasoning=args.drop_reasoning,
+                        keep_teacher_addendum=args.keep_teacher_addendum,
+                    )
                 else:
-                    row = episode_row(episode, drop_reasoning=args.drop_reasoning)
+                    row = episode_row(
+                        episode,
+                        drop_reasoning=args.drop_reasoning,
+                        keep_teacher_addendum=args.keep_teacher_addendum,
+                    )
                     rows = [row] if row is not None else []
                 counts["episodes"] += 1
                 for row in rows:

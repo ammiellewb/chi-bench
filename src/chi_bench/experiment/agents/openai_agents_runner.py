@@ -38,9 +38,11 @@ from typing import Any
 from chi_bench.experiment.agents.nemotron_tool_protocol import NEMOTRON_ULTRA_256K_MODEL
 from chi_bench.experiment.agents.openai_agents_compaction import (
     EXTENSION_KEY,
+    TEACHER_ADDENDUM_ENV,
     CompactingTransport,
     CompactionSpec,
     ToolOutputStore,
+    with_teacher_addendum,
 )
 from chi_bench.experiment.agents.openai_agents_resilience import (
     CLAIM_DONE_TOOL,
@@ -906,6 +908,9 @@ async def run_agent(instruction: str, mcp_url: str, logs_dir: Path = DEFAULT_LOG
     instructions = SYSTEM_PROMPT
     if gate is not None:
         instructions = f"{SYSTEM_PROMPT}\n\n{gate.prompt()}"
+    # Last, so it is one exact suffix the SFT exporter can remove (see with_teacher_addendum).
+    teacher_addendum = os.environ.get(TEACHER_ADDENDUM_ENV, "")
+    instructions = with_teacher_addendum(instructions, teacher_addendum)
 
     def _wrap_model(inner: Any) -> ResilientModel:
         return ResilientModel(inner, stages=stages, rewrites=rewrites, nudges=nudges)
@@ -979,6 +984,7 @@ async def run_agent(instruction: str, mcp_url: str, logs_dir: Path = DEFAULT_LOG
             f"completion_checks={nudges.completion_checks}"
         )
         print(f"Compaction: {json.dumps(compaction.to_dict()) if compaction.active else '<off>'}")
+        print(f"Teacher addendum: {len(teacher_addendum.strip())} chars")
         print("---")
 
         error: str | None = None

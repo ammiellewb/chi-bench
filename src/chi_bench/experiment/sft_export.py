@@ -35,6 +35,7 @@ from chi_bench.experiment.agents.openai_agents_compaction import (
     content_text,
     read_output_tool_schema,
     request_sha256,
+    without_teacher_addendum,
 )
 from chi_bench.experiment.episodes import load_exchanges, request_messages
 
@@ -59,6 +60,16 @@ class Episode:
     turns: list[Turn]
     spec: CompactionSpec | None
     meta: dict[str, Any] = field(default_factory=dict)
+    # Teacher-only system-prompt text the episode was sampled with (``run_episodes
+    # --teacher-addendum``). Samples drop it unless the caller keeps it explicitly.
+    teacher_addendum: str | None = None
+
+    def student_messages(
+        self, messages: list[dict[str, Any]], *, keep_teacher_addendum: bool = False
+    ) -> list[dict[str, Any]]:
+        if not self.teacher_addendum or keep_teacher_addendum:
+            return messages
+        return without_teacher_addendum(messages, self.teacher_addendum)
 
 
 def reply_message(record: dict[str, Any]) -> dict[str, Any] | None:
@@ -163,7 +174,11 @@ def template_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def turn_rows(
-    episode: Episode, spec: CompactionSpec | None = None, *, drop_reasoning: bool = False
+    episode: Episode,
+    spec: CompactionSpec | None = None,
+    *,
+    drop_reasoning: bool = False,
+    keep_teacher_addendum: bool = False,
 ) -> list[dict[str, Any]]:
     rows = []
     for turn, messages, tools in compacted_turns(episode, spec):
@@ -172,6 +187,7 @@ def turn_rows(
         reply = dict(turn.reply)
         if drop_reasoning:
             reply.pop("reasoning_content", None)
+        messages = episode.student_messages(messages, keep_teacher_addendum=keep_teacher_addendum)
         prompt = template_messages(messages)
         rows.append(
             {
@@ -193,7 +209,11 @@ def turn_rows(
 
 
 def episode_row(
-    episode: Episode, spec: CompactionSpec | None = None, *, drop_reasoning: bool = False
+    episode: Episode,
+    spec: CompactionSpec | None = None,
+    *,
+    drop_reasoning: bool = False,
+    keep_teacher_addendum: bool = False,
 ) -> dict[str, Any] | None:
     spec = spec or episode.spec or CompactionSpec()
     if spec.keep_last_turns is not None:
@@ -203,6 +223,7 @@ def episode_row(
         return None
     last, messages, tools = turns[-1]
     reply = dict(last.reply or {})
+    messages = episode.student_messages(messages, keep_teacher_addendum=keep_teacher_addendum)
     conversation = [*messages, reply]
     if drop_reasoning:
         conversation = [
@@ -225,6 +246,9 @@ def load_recorded_episode(episode_dir: Path) -> Episode:
             for key in ("task", "attempt", "track", "stratum", "split", "model", "label")
         }
         episode.meta["code_reward"] = row.get("code_reward")
+        addendum = row.get("teacher_addendum") or {}
+        episode.teacher_addendum = addendum.get("text") or None
+        episode.meta["teacher_addendum_sha256"] = addendum.get("sha256")
     return episode
 
 

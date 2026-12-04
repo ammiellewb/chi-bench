@@ -19,6 +19,7 @@ from chi_bench.experiment.agents.openai_agents_compaction import (
     compact_tools,
     read_output_page,
     stage_menu,
+    with_teacher_addendum,
 )
 from chi_bench.experiment.agents.openai_agents_runner import build_openai_client
 from chi_bench.experiment.episodes import load_exchanges
@@ -216,9 +217,10 @@ async def test_exporter_rebuilds_every_sent_context_byte_for_byte(
         exchange_log=log, spec=spec, store=store, inner_transport=httpx.MockTransport(vllm)
     )
     tools = build_local_tools(tmp_path, read_output=(store, spec))
+    addendum = "Read every document before judging.\n1. Teacher-only guidance."
     agent = agents.Agent(
         name="t",
-        instructions="sys",
+        instructions=with_teacher_addendum("sys", addendum),
         tools=tools,
         model=OpenAIChatCompletionsModel(model="m", openai_client=client),
     )
@@ -248,6 +250,18 @@ async def test_exporter_rebuilds_every_sent_context_byte_for_byte(
         assert json.dumps(tools_sent, sort_keys=True) == json.dumps(body["tools"], sort_keys=True)
     rows = turn_rows(episode)
     assert [r["completion"][0].get("content") for r in rows][-1] == "done"
+
+    # The teacher saw the addendum (and the digests above cover it); the student's samples
+    # drop exactly that suffix, unless asked to keep it, and a different text is refused.
+    assert sent[0]["messages"][0]["content"] == f"sys\n\n{addendum}"
+    episode.teacher_addendum = addendum
+    assert {r["prompt"][0]["content"] for r in turn_rows(episode)} == {"sys"}
+    kept = turn_rows(episode, keep_teacher_addendum=True)
+    assert kept[0]["prompt"][0]["content"] == f"sys\n\n{addendum}"
+    episode.teacher_addendum = "Something else."
+    with pytest.raises(ValueError, match="teacher addendum"):
+        turn_rows(episode)
+    episode.teacher_addendum = None
     with pytest.raises(ValueError, match="stubbing"):
         episode_row(episode)
     with pytest.raises(ValueError, match="its spec"):

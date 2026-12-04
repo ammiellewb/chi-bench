@@ -43,6 +43,32 @@ COMPACTION_ENV = "OPENAI_AGENTS_COMPACTION"
 READ_OUTPUT_TOOL = "local-read_tool_output"
 SPEC_VERSION = 1
 
+# Teacher-only system-prompt addendum, used when a stronger model samples distillation data.
+# The runner appends it to the system prompt as one exact suffix; the exporter removes that
+# suffix after the digest check, so the student trains on the system prompt it is served with.
+TEACHER_ADDENDUM_ENV = "OPENAI_AGENTS_TEACHER_ADDENDUM"
+TEACHER_ADDENDUM_SEPARATOR = "\n\n"
+
+
+def with_teacher_addendum(instructions: str, addendum: str) -> str:
+    addendum = addendum.strip()
+    return f"{instructions}{TEACHER_ADDENDUM_SEPARATOR}{addendum}" if addendum else instructions
+
+
+def without_teacher_addendum(messages: list[dict[str, Any]], addendum: str) -> list[dict[str, Any]]:
+    """``messages`` with the addendum removed from the system prompt; raises if it is absent."""
+    suffix = f"{TEACHER_ADDENDUM_SEPARATOR}{addendum.strip()}"
+    out = [dict(message) for message in messages]
+    for message in out:
+        content = message.get("content")
+        if message.get("role") == "system" and isinstance(content, str):
+            if not content.endswith(suffix):
+                break
+            message["content"] = content[: -len(suffix)]
+            return out
+    raise ValueError("the system prompt does not end with the recorded teacher addendum")
+
+
 # Tool-calling turns whose results stay verbatim under ``keep_last_turns``, and outputs
 # shorter than this stay verbatim at any age: a stub would be about as long.
 DEFAULT_STUB_MIN_CHARS = 400
@@ -652,6 +678,8 @@ __all__ = [
     "EXTENSION_KEY",
     "READ_OUTPUT_TOOL",
     "STAGE_TOOL_MENUS",
+    "TEACHER_ADDENDUM_ENV",
+    "TEACHER_ADDENDUM_SEPARATOR",
     "CompactingTransport",
     "CompactionSpec",
     "ToolOutputStore",
@@ -670,4 +698,6 @@ __all__ = [
     "request_sha256",
     "stage_menu",
     "stub_text",
+    "with_teacher_addendum",
+    "without_teacher_addendum",
 ]
