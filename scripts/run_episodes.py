@@ -41,6 +41,7 @@ import threading
 import time
 import traceback
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -656,6 +657,11 @@ def main() -> int:
     parser.add_argument("--label", default="")
     parser.add_argument("--resume", action="store_true", help="Skip episodes already recorded")
     parser.add_argument(
+        "--no-new-after",
+        type=lambda text: datetime.fromisoformat(text).timestamp(),
+        help="ISO 8601 time with offset after which workers start no new episode",
+    )
+    parser.add_argument(
         "--retry-errors",
         action="store_true",
         help="With --resume, rerun episodes whose last row is a harness error",
@@ -717,6 +723,9 @@ def main() -> int:
     def worker(server: Server) -> None:
         server.start(first_fixtures)
         while True:
+            if args.no_new_after is not None and time.time() >= args.no_new_after:
+                print(f"w{server.index}: start deadline passed, taking no new episodes", flush=True)
+                return
             try:
                 spec = pending.get_nowait()
             except queue.Empty:
@@ -748,6 +757,10 @@ def main() -> int:
                 )
 
     threads = [threading.Thread(target=worker, args=(s,), daemon=True) for s in servers]
+    # SIGTERM (a scheduler's hard stop) unwinds through ``finally`` so every cb serve is
+    # stopped; agent sandboxes die with this process (bwrap --die-with-parent). Episodes
+    # still running are lost and leave no row, so --resume reruns them.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     try:
         for thread in threads:
             thread.start()
