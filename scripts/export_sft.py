@@ -25,7 +25,13 @@ from chi_bench.experiment import training_split
 from chi_bench.experiment.sft_export import episode_row, load_recorded_episode, turn_rows
 
 
-def _render_ready(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _render_ready(messages: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+    """Messages with tool-call arguments parsed to objects, or None if any is not an object.
+
+    The Qwen chat template iterates arguments as a mapping, so a call whose arguments are
+    not a JSON object (a reply cut off mid-argument) cannot be rendered by the tokenizer or
+    by the trainer; vLLM could not render that history either, so the episode ends there.
+    """
     out = []
     for message in messages:
         calls = message.get("tool_calls")
@@ -33,12 +39,15 @@ def _render_ready(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
             parsed = []
             for call in calls:
                 function = dict(call.get("function") or {})
-                if isinstance(function.get("arguments"), str):
+                arguments = function.get("arguments")
+                if isinstance(arguments, str):
                     try:
-                        function["arguments"] = json.loads(function["arguments"])
+                        arguments = json.loads(arguments)
                     except ValueError:
-                        pass
-                parsed.append({**call, "function": function})
+                        return None
+                if not isinstance(arguments, dict):
+                    return None
+                parsed.append({**call, "function": {**function, "arguments": arguments}})
             message = {**message, "tool_calls": parsed}
         out.append(message)
     return out
@@ -105,10 +114,14 @@ def main() -> int:
                     rows = [row] if row is not None else []
                 counts["episodes"] += 1
                 for row in rows:
+                    messages = row.get("messages") or [*row["prompt"], *row["completion"]]
+                    renderable = _render_ready(messages)
+                    if renderable is None:
+                        counts["rows_unrenderable_tool_arguments"] += 1
+                        continue
                     if tokenizer is not None:
-                        messages = row.get("messages") or [*row["prompt"], *row["completion"]]
                         text = tokenizer.apply_chat_template(
-                            _render_ready(messages),
+                            renderable,
                             tools=row.get("tools") or None,
                             tokenize=False,
                             enable_thinking=False,
